@@ -755,6 +755,21 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates identical global barriers within a single `Barrier` call,
+    /// preserving first-seen order (all barriers in one batch execute together).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn dedup_kept(&mut self) {
+        let mut out = 0;
+        for i in 0..self.kept.len() {
+            let g = self.kept[i];
+            if !self.kept[..out].contains(&g) {
+                self.kept[out] = g;
+                out += 1;
+            }
+        }
+        self.kept.truncate(out);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -2069,5 +2084,15 @@ mod tests {
         let mut seen = Default::default();
         assert_eq!(transition_runs(&[t(1), t(2)], &mut seen).count(), 1);
         assert_eq!(transition_runs(&[t(2), t(1)], &mut seen).count(), 1);
+    }
+
+    #[test]
+    fn dedup_kept_collapses_duplicate_global_barriers_preserving_order() {
+        let a = Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] };
+        let mut read = Read::default();
+        read.kept = vec![a, b, a, b, a];
+        read.dedup_kept();
+        assert_eq!(read.kept, vec![a, b]);
     }
 }

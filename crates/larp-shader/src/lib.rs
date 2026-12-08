@@ -139,4 +139,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_F16_SHORT",
     // Mesh programs in passes of a smaller host group (`emit/lower.rs`, `mesh_group_of`).
     "LARP_MESH_GROUP",
+    // Ylia's bit-exact min/max and med3 forms (`emit/lower.rs`).
+    "LARP_MINMAX_NONZERO",
+    "LARP_MED3_CLAMP",
 ];

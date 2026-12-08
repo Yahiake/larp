@@ -26,7 +26,11 @@ impl Tables {
 }
 
 /// Unpacks `src`, a stream of BC format `bc`, into `dst`, whose length gives
-/// the block count. `dst` is left untouched on an error.
+/// the block count. `dst` is left untouched on an error. Each thread keeps the
+/// crate's record buffer, in host memory, between calls: up to 8 MiB, the
+/// records of a 4 MiB BC6H or BC7 request. So on a CPU with AVX2 a warm
+/// worker decodes without allocating; the scalar fallback allocates on every
+/// call.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     fast_bcpack::decode(bc, src, dst, &tables.0)
 }

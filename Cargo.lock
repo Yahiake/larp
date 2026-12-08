@@ -165,9 +165,9 @@ dependencies = [
 
 [[package]]
 name = "fast-bcpack"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a1042be7012125c9dc3d2d51d0c227b6dcf9c1fbce0f7140cdc54389fae52e9"
+checksum = "06ede0197d98b37e39631b5b4545f5feb6b185181510eb0d0cffb8a17b202c70"
 
 [[package]]
 name = "find-msvc-tools"

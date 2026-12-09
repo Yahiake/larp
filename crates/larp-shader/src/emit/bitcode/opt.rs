@@ -70,7 +70,9 @@ pub const FIRST: u32 = 32;
 /// (`LARP_W32_BARRIER_OPT`): drops covered adjacent barriers, read-after-read
 /// TGSM-only `barrier(9)` between LDS loads, and dead trailing TGSM-only
 /// `barrier(9)` before `Term::Ret`.
-pub const BARRIERS: u32 = 128;
+/// Uses bit 8 (`256`) rather than `128` to avoid colliding with `#3505`
+/// (`MASKED_SELECT = 128`, default-on in `MODULE`) regardless of merge order.
+pub const BARRIERS: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.

@@ -1635,13 +1635,6 @@ impl ContentIndex {
             .get(&(name.path, name.index))
             .is_some_and(|levels| levels.iter().any(|&f| f < name.first))
     }
-
-    fn coarser_first_levels(&self, name: Name) -> Vec<u32> {
-        let Some(levels) = self.0.get(&(name.path, name.index)) else {
-            return Vec::new();
-        };
-        levels.iter().copied().filter(|&f| f > name.first).collect()
-    }
 }
 
 /// Every complete mip texture on the card by its name (module comment,
@@ -1694,24 +1687,32 @@ impl<T: StoreTexture> Store<T> {
     }
 
     /// Drops older coarser kept entries (`entry.first > name.first`) for the
-    /// same `(path, index)` when a finer level set is inserted or kept.
+    /// same `(path, index)` when a finer level set is inserted or kept,
+    /// traversing `by_content` in-place with zero heap allocations.
     fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
-        let coarser: Vec<Name> = self
-            .by_content
-            .coarser_first_levels(name)
-            .into_iter()
-            .filter_map(|first| {
+        let key = (name.path, name.index);
+        let mut empty = false;
+        if let Some(levels) = self.by_content.0.get_mut(&key) {
+            levels.retain(|&first| {
+                if first <= name.first {
+                    return true;
+                }
                 let candidate = Name { path: name.path, index: name.index, first };
-                self.by_name.get(&candidate).is_some_and(|s| s.users == 0).then_some(candidate)
-            })
-            .collect();
-        for candidate in coarser {
-            if let Some(s) = self.remove_entry(candidate) {
-                self.kept.remove(&s.since);
-                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-                self.going.push_back((crate::host::started(), frame, s.bytes));
-                add(SUPERSEDED, 1);
-            }
+                if !self.by_name.get(&candidate).is_some_and(|s| s.users == 0) {
+                    return true;
+                }
+                if let Some(s) = self.by_name.remove(&candidate) {
+                    self.kept.remove(&s.since);
+                    self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                    self.going.push_back((crate::host::started(), frame, s.bytes));
+                    add(SUPERSEDED, 1);
+                }
+                false
+            });
+            empty = levels.is_empty();
+        }
+        if empty {
+            self.by_content.0.remove(&key);
         }
     }
     /// The texture of `name` for a change of a handle of description `key`
@@ -1968,9 +1969,9 @@ mod kept_cap_tests {
         idx.insert(mip0);
         assert!(idx.has_finer(mip2));
         assert!(idx.has_finer(mip4));
-        let mut coarser = idx.coarser_first_levels(mip0);
-        coarser.sort_unstable();
-        assert_eq!(coarser, vec![2, 4]);
+        let mut levels = idx.0.get(&(10, 20)).cloned().unwrap();
+        levels.sort_unstable();
+        assert_eq!(levels, vec![0, 2, 4]);
 
         idx.remove(mip0);
         assert!(!idx.has_finer(mip2));
@@ -2037,7 +2038,9 @@ mod store_tests {
         assert_eq!(store.kept.len(), 1);
         assert_eq!(store.kept_bytes, 1 << 20);
         assert!(store.going.is_empty());
-        assert_eq!(store.by_content.coarser_first_levels(fine), vec![4, 6]);
+        let mut before_levels = store.by_content.0.get(&(7, 11)).cloned().unwrap();
+        before_levels.sort_unstable();
+        assert_eq!(before_levels, vec![4, 6]);
 
         assert!(store.enter_at(fine, key, &t_fine, None, 3));
 

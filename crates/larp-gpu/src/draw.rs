@@ -562,6 +562,38 @@ fn index_view_match(bound: Option<D3D12_INDEX_BUFFER_VIEW>, next: D3D12_INDEX_BU
     })
 }
 
+/// Whether `input_buffers` skips views equal to the ones last emitted
+/// ([`HostInputViews`]). Always outside tests; a test may turn it off to
+/// count what the same build emits without the skip.
+#[cfg(not(test))]
+#[inline(always)]
+const fn host_input_dedup() -> bool {
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: [`host_input_dedup`]'s answer on this thread.
+    static HOST_INPUT_DEDUP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Test-only: `IASetVertexBuffers` / `IASetIndexBuffer` calls
+    /// `input_buffers` recorded on this thread.
+    static HOST_INPUT_EMITTED: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+
+#[cfg(test)]
+fn host_input_dedup() -> bool {
+    HOST_INPUT_DEDUP.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn host_input_emitted(slot: usize) {
+    HOST_INPUT_EMITTED.with(|c| {
+        let mut n = c.get();
+        n[slot] += 1;
+        c.set(n);
+    });
+}
+
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
 /// list and its refreshes ([`HostList::refresh_key`]: another host list has
@@ -3203,16 +3235,19 @@ impl State {
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
             let emit_vb = count > 0
-                && !vertex_views_match(
-                    &self.host_input.vertex,
-                    self.host_input.vertex_count,
-                    &views[..count],
-                );
+                && !(host_input_dedup()
+                    && vertex_views_match(
+                        &self.host_input.vertex,
+                        self.host_input.vertex_count,
+                        &views[..count],
+                    ));
             if emit_vb {
                 // SAFETY: an open list; the views name live host buffers.
                 unsafe {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
+                #[cfg(test)]
+                host_input_emitted(0);
                 self.host_input.vertex[..count].copy_from_slice(&views[..count]);
                 self.host_input.vertex_count = count as u8;
             }
@@ -3233,9 +3268,11 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            if !index_view_match(self.host_input.index, view) {
+            if !(host_input_dedup() && index_view_match(self.host_input.index, view)) {
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
+                #[cfg(test)]
+                host_input_emitted(1);
                 self.host_input.index = Some(view);
             }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
@@ -8123,5 +8160,172 @@ mod host_input_views_tests {
         assert!(state.host_input.index.is_none());
         assert!(!vertex_views_match(&state.host_input.vertex, state.host_input.vertex_count, &[v0]));
         assert!(!index_view_match(state.host_input.index, ib0));
+    }
+
+    /// A title buffer address no other test registers.
+    const ADDRESS: u64 = 0x4_3726_0000;
+
+    /// `IASetVertexBuffers` / `IASetIndexBuffer` calls since the last take.
+    fn take() -> [usize; 2] {
+        super::HOST_INPUT_EMITTED.with(|c| c.replace([0, 0]))
+    }
+
+    /// One fixed sequence through the real `State::input_buffers` on `list`
+    /// (open on entry, open again on return): the calls it recorded per step.
+    fn sequence(
+        list: &crate::host::HostList,
+        allocator: &windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+    ) -> Vec<(&'static str, [usize; 2])> {
+        use super::{IndexView, VertexView};
+        let mut out = Vec::new();
+        let mut state = State::default();
+        let mut vb = VertexView { address: ADDRESS, size: 256, stride: 16 };
+        let mut ib = IndexView { address: ADDRESS + 512, size: 256, format: DXGI_FORMAT_R16_UINT.0 as u32 };
+        let bind = |s: &mut State, v: VertexView, i: IndexView| {
+            s.set_vertex_buffers(0, &[v]);
+            s.set_index_buffer(Some(&i));
+        };
+        take();
+        bind(&mut state, vb, ib);
+        assert!(state.input_buffers(list, 1, true));
+        out.push(("first indexed binding", take()));
+        for _ in 0..64 {
+            assert!(state.input_buffers(list, 1, true));
+        }
+        out.push(("64 untouched inputs", take()));
+        for _ in 0..64 {
+            bind(&mut state, vb, ib);
+            assert!(state.input_buffers(list, 1, true));
+        }
+        out.push(("64 identical explicit rebinds", take()));
+        crate::descriptor::stage::changed(ADDRESS, ADDRESS + 1024);
+        assert!(state.input_buffers(list, 1, true));
+        out.push(("stage seq moved, same host views", take()));
+        vb.stride = 32;
+        ib.format = DXGI_FORMAT_R32_UINT.0 as u32;
+        bind(&mut state, vb, ib);
+        assert!(state.input_buffers(list, 1, true));
+        out.push(("changed stride and index format", take()));
+        // SAFETY: an open list; foreign commands clear its state.
+        unsafe { list.list.ClearState(None) };
+        state.after_foreign(list);
+        assert!(state.input_buffers(list, 1, true));
+        out.push(("after foreign commands", take()));
+        state.tables_done();
+        assert!(state.input_buffers(list, 1, true));
+        out.push(("after tables_done", take()));
+        // SAFETY: the list was never executed, so its allocator is free.
+        unsafe {
+            list.list.Close().expect("close");
+            allocator.Reset().expect("allocator reset");
+            list.list.Reset(allocator, None).expect("list reset");
+        }
+        state.reset(std::ptr::null());
+        bind(&mut state, vb, ib);
+        assert!(state.input_buffers(list, 1, true));
+        out.push(("after command list reset", take()));
+        for _ in 0..64 {
+            bind(&mut state, vb, ib);
+            assert!(state.input_buffers(list, 0, false));
+        }
+        out.push(("64 no-slot non-indexed inputs", take()));
+        // SAFETY: as above.
+        unsafe {
+            list.list.Close().expect("close");
+            allocator.Reset().expect("allocator reset");
+            list.list.Reset(allocator, None).expect("list reset");
+        }
+        out
+    }
+
+    /// Counts the host IA calls the real `State::input_buffers` records on a
+    /// WARP list over one sequence, with the dedup off (every resolved view
+    /// emitted, as before it) and on, including the invalidation paths.
+    /// Adapted from Altroo's measurement probe on #3726.
+    #[test]
+    #[ignore = "requires D3D12 WARP; registers a title buffer in the global table"]
+    fn input_buffers_host_calls_cached_vs_uncached() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::core::Interface;
+
+        eprintln!(
+            "size_of::<State>() = {}, size_of::<HostInputViews>() = {}",
+            std::mem::size_of::<State>(),
+            std::mem::size_of::<HostInputViews>()
+        );
+        // SAFETY: plain WARP device, allocator, list and buffer creation.
+        let (allocator, raw, buffer) = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("device");
+            let device = device.expect("device");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let raw: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("list");
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buffer,
+                )
+                .expect("buffer");
+            (allocator, raw, buffer.expect("buffer"))
+        };
+        let (mut list, log) = crate::host::pix_test_support::mock_host_list();
+        // Older runtimes' WARP has no `ID3D12GraphicsCommandList7`; then the
+        // mock's stays, and any call through it fails `assert_no_failures`.
+        if let Ok(list7) = raw.cast() {
+            list.list7 = list7;
+        }
+        list.list = raw;
+        crate::shadow::register_test_copy(buffer, ADDRESS, 65536);
+
+        super::HOST_INPUT_DEDUP.with(|d| d.set(false));
+        let uncached = sequence(&list, &allocator);
+        super::HOST_INPUT_DEDUP.with(|d| d.set(true));
+        let cached = sequence(&list, &allocator);
+        crate::shadow::unregister(ADDRESS as usize, ADDRESS);
+        // SAFETY: an open list.
+        unsafe { list.list.Close() }.expect("close");
+        log.assert_no_failures();
+
+        for ((step, a), (_, b)) in uncached.iter().zip(&cached) {
+            eprintln!("{step}: uncached vertex={} index={}, cached vertex={} index={}", a[0], a[1], b[0], b[1]);
+        }
+        let counts = |v: &[(&str, [usize; 2])]| v.iter().map(|s| s.1).collect::<Vec<_>>();
+        assert_eq!(
+            counts(&uncached),
+            [[1, 1], [0, 0], [64, 64], [1, 1], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]]
+        );
+        assert_eq!(
+            counts(&cached),
+            [[1, 1], [0, 0], [0, 0], [0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]]
+        );
     }
 }

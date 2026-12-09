@@ -1319,12 +1319,13 @@ pub(super) fn lane_uniform(
     st: &Structured,
     all: &[bool],
     per_lane: &[Value],
+    strict: bool,
 ) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let tainted = tainted_scalars(p, per_lane);
+    let tainted = if strict { tainted_scalars(p, per_lane) } else { HashSet::new() };
     let mut same: HashSet<Value> = HashSet::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
-        if !all.get(b).copied().unwrap_or(false) {
+        if strict && !all.get(b).copied().unwrap_or(false) {
             continue;
         }
         let block = &p.blocks[b];
@@ -3361,7 +3362,9 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, &per_lane),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => {
+                    lane_uniform(p, x.st, all, &per_lane, super::w32_barrier_opt())
+                }
                 _ => HashSet::new(),
             },
             whole_blocks: &fixed.whole_blocks,
@@ -16933,19 +16936,22 @@ mod w32_barrier_opt_tests {
         let v2_val = p_uni.blocks[0].insts[3].writes[0].1;
         let all_true = vec![true; p_uni.blocks.len()];
         let all_false = vec![false; p_uni.blocks.len()];
-        let uni_clean = lane_uniform(&p_uni, &st_uni, &all_true, &[]);
+        let uni_clean = lane_uniform(&p_uni, &st_uni, &all_true, &[], true);
         assert!(uni_clean.contains(&v1_val) && uni_clean.contains(&v2_val));
-        let uni_tainted = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val]);
+        let uni_tainted = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val], true);
         assert!(
             !uni_tainted.contains(&v1_val),
             "VGPR derived from tainted waterfall/own_bits SGPR must be excluded from lane_uniform"
         );
         assert!(uni_tainted.contains(&v2_val), "unrelated constant VGPR remains uniform");
-        let uni_not_all = lane_uniform(&p_uni, &st_uni, &all_false, &[]);
+        let uni_not_all = lane_uniform(&p_uni, &st_uni, &all_false, &[], true);
         assert!(
             uni_not_all.is_empty(),
             "definitions in non-all-lane blocks must be excluded from lane_uniform"
         );
+        // With `strict = false` (default-off path), upstream behavior is preserved bit-for-bit.
+        let uni_off = lane_uniform(&p_uni, &st_uni, &all_true, &[s4_val], false);
+        assert!(uni_off.contains(&v1_val) && uni_off.contains(&v2_val));
     }
 }
 

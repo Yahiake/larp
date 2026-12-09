@@ -7884,6 +7884,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clear_gives_back_every_dynamic_slot_it_holds() {
+        use std::sync::atomic::Ordering;
+
+        // Device-free: a magic heap key `release_dynamic` counts without a
+        // heap to find. `State::clear` must hand back every run it holds; a
+        // merge that silently empties this loop drains the small dynamic
+        // pool, after which every later table list is refused and dropped.
+        let key = crate::descriptor::RELEASE_DYNAMIC_TEST_KEY;
+        crate::descriptor::RELEASE_DYNAMIC_TEST_CALLS.store(0, Ordering::Relaxed);
+
+        let mut state = Box::<State>::default();
+        state.dynamic.push((key, 10, 1));
+        state.dynamic.push((key, 20, 4));
+        state.dynamic.push((key, 30, 2));
+
+        state.clear();
+
+        assert_eq!(
+            crate::descriptor::RELEASE_DYNAMIC_TEST_CALLS.load(Ordering::Relaxed),
+            3,
+            "clear() must give back every dynamic slot the list still holds"
+        );
+        assert!(state.dynamic.is_empty());
+    }
+
     /// The evidence's inputs: `rects = u32::MAX / 3`, `stride = u32::MAX`.
     /// Pre-fix, `rects * 6 * stride` wrapped to a wrong small u64; the
     /// helper must refuse instead.

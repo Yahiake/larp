@@ -117,11 +117,10 @@ const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
-/// The largest thread-group dimension kept from a native program. No valid
-/// dispatch declares a dimension past 1024 (D3D and Vulkan cap one there),
-/// and 1024^3 fits `u32`, so a product of the three kept dimensions cannot
-/// overflow downstream.
-const MAX_THREADS_DIM: u32 = 1024;
+/// The most threads one compute group holds, on the console's GPU and in
+/// D3D12 (`D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP`). A native program
+/// declaring more is malformed.
+const MAX_GROUP_THREADS: u32 = 1024;
 const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
@@ -359,12 +358,16 @@ pub(crate) fn group_threads(threads: &[u32; 3]) -> u32 {
     threads.iter().fold(1, |a, &b| a.saturating_mul(b))
 }
 
-/// A parsed thread-group size with each dimension clamped to
-/// [`MAX_THREADS_DIM`], so products of the three never overflow `u32`
-/// downstream ([`group_threads`] also saturates, for programs built here
-/// rather than parsed).
-fn clamped_threads(threads: [u32; 3]) -> [u32; 3] {
-    threads.map(|n| n.min(MAX_THREADS_DIM))
+/// A parsed thread-group size, refused when the group holds more than
+/// [`MAX_GROUP_THREADS`] threads. Every parsed group therefore has a product
+/// that fits `u32` with room to spare, so the sites that multiply the
+/// dimensions plainly stay exact ([`group_threads`] also saturates, for
+/// programs built here rather than parsed).
+fn group_size(threads: [u32; 3]) -> Result<[u32; 3], ShaderError> {
+    if group_threads(&threads) > MAX_GROUP_THREADS {
+        return Err(Malformed("CS thread group holds more than 1024 threads"));
+    }
+    Ok(threads)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -609,11 +612,11 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Vs => vs_io(stage_data)?,
             HwStage::Cs => StageIo::Cs(ComputeIo {
                 rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                threads: clamped_threads([
+                threads: group_size([
                     u32_at(stage_data, CS_THREADS)?,
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
-                ]),
+                ])?,
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
@@ -750,17 +753,77 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parsed_thread_dimensions_are_clamped() {
-        assert_eq!(clamped_threads([u32::MAX, u32::MAX, u32::MAX]), [1024, 1024, 1024]);
-        assert_eq!(clamped_threads([65536, 64, 1]), [1024, 64, 1]);
-        // Valid sizes are kept as declared.
-        for valid in [[64, 1, 1], [8, 8, 1], [1024, 1024, 64], [0, 1, 1]] {
-            assert_eq!(clamped_threads(valid), valid);
+    /// An unpacked FSSM blob holding one compute program of `threads`.
+    fn cs_fssm(threads: [u32; 3]) -> Vec<u8> {
+        const START: usize = 0x68; // just past the slot table
+        const STAGE: usize = START + RECORD_SIZE as usize;
+        const CODE: usize = STAGE + CS_THREADS + 12;
+        let mut payload = vec![0u8; CODE + 4];
+        payload[0..8].copy_from_slice(&GRAPHICS_SLOT_COUNT.to_le_bytes());
+        for (stage, at) in SLOTS {
+            let slot = if stage == HwStage::Cs {
+                START as u64
+            } else {
+                ABSENT
+            };
+            payload[at..at + 8].copy_from_slice(&slot.to_le_bytes());
         }
-        // No product of kept dimensions overflows `u32` (this panics in a
-        // debug build if it does).
-        assert_eq!(clamped_threads([u32::MAX; 3]).iter().product::<u32>(), 1024 * 1024 * 1024);
+        payload[START..START + 8].copy_from_slice(&(CODE as u64).to_le_bytes());
+        payload[START + 8..START + 16].copy_from_slice(&4u64.to_le_bytes());
+        for (i, n) in threads.iter().enumerate() {
+            let at = STAGE + CS_THREADS + 4 * i;
+            payload[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        fssm
+    }
+
+    #[test]
+    fn parse_keeps_groups_up_to_1024_threads() {
+        for valid in [
+            [64, 1, 1],
+            [8, 8, 1],
+            [32, 32, 1],
+            [1024, 1, 1],
+            [1, 1, 1024],
+            [0, 1, 1],
+        ] {
+            let parsed = programs(&cs_fssm(valid)).expect("valid group parses");
+            match parsed.as_slice() {
+                [
+                    NativeProgram {
+                        io: StageIo::Cs(cs),
+                        ..
+                    },
+                ] => assert_eq!(cs.threads, valid),
+                other => panic!("expected one compute program for {valid:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_rejects_groups_past_1024_threads() {
+        for invalid in [
+            // Each dimension within 1024, the group past it.
+            [32, 32, 2],
+            [1024, 2, 1],
+            [1024, 1024, 1],
+            [1024, 1024, 1024],
+            // Single dimensions past 1024.
+            [1025, 1, 1],
+            [1, 1, 65536],
+            // Products that wrap `u32` (65536 x 65536 wraps to 0).
+            [65536, 65536, 1],
+            [u32::MAX, u32::MAX, u32::MAX],
+        ] {
+            assert!(
+                matches!(programs(&cs_fssm(invalid)), Err(Malformed(_))),
+                "group {invalid:?} must be refused as malformed"
+            );
+        }
     }
 
     #[test]
@@ -769,7 +832,10 @@ mod tests {
         assert_eq!(group_threads(&[65536, 65536, 1]), u32::MAX);
         assert_eq!(group_threads(&[u32::MAX, 2, 1]), u32::MAX);
         assert_eq!(group_threads(&[8, 8, 1]), 64);
-        let cs = ComputeIo { rsrc2: 0, threads: [u32::MAX, 2, 1] };
+        let cs = ComputeIo {
+            rsrc2: 0,
+            threads: [u32::MAX, 2, 1],
+        };
         assert_eq!(cs.group_threads(), u32::MAX);
     }
 }

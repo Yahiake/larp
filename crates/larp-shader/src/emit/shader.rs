@@ -832,6 +832,15 @@ impl Shader {
                 }
             }
         }
+        // The group's common work out of the pass loop of a mesh program in passes, on the
+        // cleaned-up module (`bitcode::hoist`). Where it does not find the pass loop's form it
+        // leaves the module as it is.
+        if self.mesh.is_some()
+            && self.mesh_group.is_some()
+            && super::shader_opt() & super::bitcode::opt::HOIST != 0
+        {
+            let _ = super::bitcode::hoist::hoist(&mut self.m, self.entry);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

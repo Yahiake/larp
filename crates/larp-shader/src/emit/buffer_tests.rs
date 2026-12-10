@@ -1518,6 +1518,35 @@ mod gpu {
         lower::TEST_HOST_NVIDIA.set(was.2);
     }
 
+    /// The hoist (`LARP_SHADER_OPT` bit 128, `bitcode::hoist`) leaves a program that writes
+    /// memory as it is: [`mesh_emit`] (console group 128 on an NVIDIA host of 32-lane waves, in
+    /// passes) stores to a buffer, and its translation is byte for byte the same with the bit
+    /// and without; a program not in passes is the same with it or without too. (What it moves
+    /// in a program that writes nothing: `bitcode::hoist`'s tests.)
+    #[test]
+    fn hoisting_leaves_a_program_that_writes_memory_and_one_not_in_passes_as_they_are() {
+        use super::super::TEST_SHADER_OPT;
+        use super::super::bitcode::opt::{ALL, HOIST};
+        let was = (
+            lower::TEST_HOST_WAVE32.replace(Some(true)),
+            lower::TEST_MESH_GROUP.replace(None),
+            lower::TEST_HOST_NVIDIA.replace(Some(true)),
+            TEST_SHADER_OPT.replace(Some(ALL)),
+        );
+        let with_bit = mesh_emit(&[], 128).dxil;
+        assert_eq!(declared_threads(&with_bit), Some(32));
+        TEST_SHADER_OPT.set(Some(ALL & !HOIST));
+        assert_eq!(mesh_emit(&[], 128).dxil, with_bit, "a program that stores was hoisted");
+        // not in passes: the bit does nothing
+        lower::TEST_MESH_GROUP.set(Some(false));
+        let plain = mesh_emit(&[], 128).dxil;
+        TEST_SHADER_OPT.set(Some(ALL));
+        assert_eq!(mesh_emit(&[], 128).dxil, plain);
+        lower::TEST_HOST_WAVE32.set(was.0);
+        lower::TEST_MESH_GROUP.set(was.1);
+        lower::TEST_HOST_NVIDIA.set(was.2);
+        TEST_SHADER_OPT.set(was.3);
+    }
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
     /// region from the table at `s[8:9]`): only compute programs take a skip wave-wide, so each
     /// lane keeps its own descriptor (non-uniform) and the mesh program still translates.

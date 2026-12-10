@@ -178,6 +178,11 @@ mod gpu {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
     }
 
+    /// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
     /// A one-thread console compute program: 4 dwords of root constants in
     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
@@ -775,6 +780,62 @@ mod gpu {
             run_cases(&shader, &cases, |backend, [a, ..], got| {
                 assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
             });
+        }
+    }
+
+    /// f32 bit patterns for the f16 narrowing tests: a sweep over all of them, and per sign
+    /// and exponent the mantissas at each bit edge (ties, the denormal and overflow edges).
+    fn f16_cases() -> Vec<u32> {
+        let mut xs: Vec<u32> = (0..=u32::MAX).step_by(65_521).collect();
+        for sign in [0, 0x8000_0000] {
+            for e in 0..=255u32 {
+                for j in 0..23 {
+                    for m in [1u32 << j, (1 << j) - 1, (1 << j) | 1, 3 << j, 0x7F_FFFF >> j, 0x7F_FFFF ^ (1 << j)] {
+                        xs.push(sign | e << 23 | (m & 0x7F_FFFF));
+                    }
+                }
+            }
+        }
+        xs
+    }
+
+    /// `LARP_F16_SHORT`: the short f16 narrowing (the default) gives the bits of the long
+    /// form (`LARP_F16_SHORT=0`) on the hardware and WARP, for every class of f32 and both
+    /// roundings: toward zero (`v_cvt_pkrtz_f16_f32`, two inputs a case) and to nearest even
+    /// (`v_cvt_f16_f32` under MODE's default).
+    #[test]
+    fn f16_short_form_matches_the_long_form() {
+        let xs = f16_cases();
+        let pairs: Vec<[u32; 4]> = xs.chunks(2).map(|p| [p[0], *p.get(1).unwrap_or(&0), 0, 0]).collect();
+        let singles: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
+        // v_cvt_pkrtz_f16_f32 v0, v1, v2; v_cvt_f16_f32 v0, v1
+        for (what, body, cases) in [
+            ("toward zero", vop2(0x2F, 0, vgpr(1), 2), &pairs),
+            ("to nearest even", vop1(0x0A, 0, vgpr(1)), &singles),
+        ] {
+            let was = lower::TEST_F16_SHORT.replace(Some(false));
+            let long = build_valu_cs(&[body]);
+            lower::TEST_F16_SHORT.set(Some(true));
+            let short = build_valu_cs(&[body]);
+            lower::TEST_F16_SHORT.set(was);
+            assert_ne!(long.dxil, short.dxil, "{what}: the switch changes nothing");
+            let mut want = std::collections::HashMap::new();
+            run_cases(&long, cases, |backend, case, got| {
+                want.insert((backend.to_owned(), case), got);
+            });
+            let (mut bad, mut mismatches, mut checked) = (Vec::new(), 0usize, 0usize);
+            run_cases(&short, cases, |backend, case, got| {
+                let w = want[&(backend.to_owned(), case)];
+                checked += 1;
+                if got != w {
+                    mismatches += 1;
+                }
+                if got != w && bad.len() < 40 {
+                    bad.push(format!("{backend}: {:#010x} {:#010x}: short {got:#010x}, long {w:#010x}", case[0], case[1]));
+                }
+            });
+            assert_eq!(mismatches, 0, "{what}: {mismatches} mismatches:\n{}", bad.join("\n"));
+            eprintln!("{what}: {} cases, {checked} results compared", cases.len());
         }
     }
 

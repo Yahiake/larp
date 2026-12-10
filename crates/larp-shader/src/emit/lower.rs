@@ -109,6 +109,9 @@ enum Stop {
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
     Fail(ShaderError),
+    /// The mesh program does not run in passes ([`mesh_group_of`]): redo it in
+    /// the form with one host thread for each console thread.
+    Ungroup,
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -116,11 +119,26 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    // A mesh program in passes (`mesh_group_of`) first; on any failure, or where the
+    // passes would meet, the form with a host thread for each console thread from scratch.
+    let mut group = mesh_group_of(parts);
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        lower.group = group;
+        let result = lower.run();
+        if group.is_some() && matches!(result, Err(Stop::Ungroup | Stop::Fail(_))) {
+            group = None;
+            bad.clear();
+            ask.clear();
+            together.clear();
+            wavewise.clear();
+            continue;
+        }
+        match result {
             Ok(l) => return Ok(l),
+            Err(Stop::Ungroup) => unreachable!("only with a group"),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -612,8 +630,14 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
-    /// Mesh: the thread index in the group (made in the entry block).
+    /// Mesh: the thread index in the group (made in the entry block; with `group`, the
+    /// console thread of the pass, made in the pass loop's header).
     flat: Option<V>,
+    /// Mesh: the console group in a smaller host group, each host thread running the
+    /// program in passes ([`mesh_group_of`]).
+    group: Option<MeshGroup>,
+    /// With `group`: the pass loop, once made ([`Lower::open_passes`]).
+    passes: Option<PassLoop>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -2397,8 +2421,9 @@ thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
     /// ([`user_zero_wanted`]), whatever the host and the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
-    /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
+    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`] and
+    /// [`mesh_group_of`], whatever [`set_host_nvidia`] said (the stage still decides, as on a
+    /// real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2827,6 +2852,77 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// Whether mesh programs may run in passes of a smaller host group ([`mesh_group_of`]), the
+/// default; `LARP_MESH_GROUP=0` keeps one host thread for each console thread.
+fn mesh_group_switch() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_GROUP.get() {
+        return on;
+    }
+    fn read() -> bool {
+        std::env::var("LARP_MESH_GROUP").map_or(true, |v| v.trim() != "0")
+    }
+    if cfg!(test) {
+        return read();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(read)
+}
+
+/// The host group of a mesh program run in passes ([`mesh_group_of`]).
+const MESH_GROUP_THREADS: u32 = 32;
+
+/// A mesh program run in passes ([`mesh_group_of`]): `n` host threads, each running `passes`
+/// console threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeshGroup {
+    n: u32,
+    passes: u32,
+}
+
+/// The pass loop of a grouped mesh program: the entry block falls into `header`, whose phi
+/// `k` counts the passes; every end of the program goes to `latch` (made when the body is
+/// done, [`Lower::close_passes`]).
+#[derive(Debug, Clone, Copy)]
+struct PassLoop {
+    header: usize,
+    k: V,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`mesh_group_switch`] as if `LARP_MESH_GROUP` said this.
+    pub(super) static TEST_MESH_GROUP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a mesh program runs in passes of a smaller host group, and how: a mesh program
+/// whose console group has T threads is declared with a host group of n threads
+/// ([`MESH_GROUP_THREADS`]), and each host thread h runs the program T / n times in a loop,
+/// pass k as console thread h + n k (its vertex, its primitive, its lane and wave numbers), so
+/// the mesh output is the same as with T host threads.
+///
+/// Every host wave of w lanes (w divides n) then holds console threads n k + w j .. n k + w j
+/// + w - 1, a wave of the console-sized group too, and its quads are the same four threads: so
+/// host-wave operations see the same lanes. That needs the host's widest wave to be 32
+/// ([`host_uses_wave32`]), and it is taken only on NVIDIA's ([`host_nvidia`]), the hosts it was
+/// measured and checked on; on any other host, and with `LARP_MESH_GROUP=0`, `None`. The passes
+/// cannot share group memory or meet at barriers (one pass of a thread would wait for another
+/// pass of the same thread): programs with LDS are refused here, those that meet, and any whose
+/// grouped lowering fails, after lowering (`Lower::run`), and they keep a host thread for each
+/// console thread.
+fn mesh_group_of(parts: &Parts) -> Option<MeshGroup> {
+    let StageIo::Ms(ms) = &parts.native.io else { return None };
+    let n = MESH_GROUP_THREADS;
+    #[cfg(test)]
+    let nvidia = TEST_HOST_NVIDIA.get().unwrap_or_else(host_nvidia);
+    #[cfg(not(test))]
+    let nvidia = host_nvidia();
+    if !mesh_group_switch() || !nvidia || !host_uses_wave32() || ms.lds_bytes > 0 || ms.threads <= n || ms.threads % n != 0 {
+        return None;
+    }
+    Some(MeshGroup { n, passes: ms.threads / n })
+}
+
 /// Whether the console runs a pixel program's depth and stencil tests
 /// before the program (`DB_SHADER_CONTROL` bit 12, DEPTH_BEFORE_SHADER:
 /// what HLSL's `[earlydepthstencil]` sets), and the host can be told the
@@ -3205,6 +3301,8 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            group: None,
+            passes: None,
             no_barrier,
             half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
@@ -3870,6 +3968,19 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        // A mesh program in passes (`mesh_group_of`): the pass loop's header before anything
+        // is made of the thread's index (the inputs and the prologue included).
+        if let Some(g) = self.group {
+            if self.s.mesh.is_none() {
+                return Err(Stop::Ungroup);
+            }
+            // (the program's first block heads a loop: its iteration counter would sit in the
+            // entry block, before the pass loop)
+            if self.counters.contains_key(&order[0]) {
+                return Err(Stop::Ungroup);
+            }
+            self.open_passes(g);
+        }
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -3960,6 +4071,18 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.settle_left()?;
+        if self.passes.is_some() {
+            // (a group barrier: one pass of a thread would wait for another pass of the same
+            // thread; group memory: the passes would share it)
+            if !self.meets.is_empty() || self.s.lds_dwords > 0 {
+                return Err(Stop::Ungroup);
+            }
+            self.close_passes();
+            // (the entry block reads a value of a pass)
+            if !self.s.m.reads_only_own(self.s.entry) {
+                return Err(Stop::Ungroup);
+            }
+        }
         // A join made after the joins were filled would go out with no edge, which the host's
         // converter faults on: the program is refused instead.
         if !(self.pending_masks.is_empty()
@@ -4098,9 +4221,10 @@ impl<'a> Lower<'a> {
                 // console's other bits (lane counts) are read by no program.
                 let f = self.mesh_thread();
                 let shift = self.s.m.i32(self.wave().trailing_zeros());
-                let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
+                let at = self.start();
+                let w = self.s.m.bin(at, Bin::LShr, f, shift);
                 let k24 = self.s.m.i32(24);
-                return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
+                return Val::I32(self.s.m.bin(at, Bin::Shl, w, k24));
             }
             _ => return Val::Missing("a pixel system input"),
         };
@@ -4969,7 +5093,7 @@ impl<'a> Lower<'a> {
             None => {
                 let at = match self.def_block.get(&lo) {
                     // Program inputs (EXEC on entry).
-                    None => self.s.entry,
+                    None => self.start(),
                     Some(&b) if b == self.cur_ir => self.cur,
                     Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
                 };
@@ -5942,7 +6066,7 @@ impl<'a> Lower<'a> {
         }
         let made = self.def_block.get(&scc).copied();
         let at = match made {
-            None => self.s.entry,
+            None => self.start(),
             Some(b) if b == self.cur_ir => self.cur,
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
@@ -6795,6 +6919,56 @@ impl<'a> Lower<'a> {
         f
     }
 
+    /// Where a thread's values of the program's start go (made of its index, or read where
+    /// a program input is made): the entry block, or with passes ([`mesh_group_of`]) the
+    /// pass loop's header, which every pass runs first.
+    fn start(&self) -> usize {
+        self.passes.map_or(self.s.entry, |p| p.header)
+    }
+
+    /// A mesh program in passes ([`mesh_group_of`]): the group declared with `g.n` threads,
+    /// and the pass loop opened: the entry block (the counts, the host thread index h, what every
+    /// thread reads alike) falls into a header whose phi k counts the passes, and the thread's
+    /// console index is h + n k there ([`Self::mesh_thread`]). The prologue's culls and the
+    /// program follow in the loop; [`Self::close_passes`] closes it.
+    fn open_passes(&mut self, g: MeshGroup) {
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let host = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let header = self.s.m.new_block();
+        self.s.m.terminate(e, Term::Br(header));
+        let k = self.s.m.phi(header, i32t);
+        let n = self.s.m.i32(g.n);
+        let step = self.s.m.bin(header, Bin::Mul, k, n);
+        let flat = self.s.m.bin(header, Bin::Add, host, step);
+        self.flat = Some(flat);
+        self.passes = Some(PassLoop { header, k });
+        self.s.mesh_group = Some(g.n);
+        self.cur = header;
+    }
+
+    /// Closes the pass loop: every end of the program (its own, and
+    /// those of loops cut at [`LOOP_LIMIT`] or of a wave gone at a left-out branch) ends the
+    /// pass alone, at a latch that starts the next pass while k + 1 < passes, else ends the
+    /// thread.
+    fn close_passes(&mut self) {
+        let (Some(pl), Some(g)) = (self.passes, self.group) else { return };
+        let (latch, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        for b in 0..self.s.m.block_count() {
+            if b != exit && matches!(self.s.m.term(b), Some(Term::Ret)) {
+                self.s.m.terminate(b, Term::Br(latch));
+            }
+        }
+        let one = self.s.m.i32(1);
+        let k1 = self.s.m.bin(latch, Bin::Add, pl.k, one);
+        let end = self.s.m.i32(g.passes);
+        let more = self.s.m.cmp(latch, pred::IULT, k1, end);
+        self.s.m.terminate(latch, Term::CondBr(more, pl.header, exit));
+        self.s.m.terminate(exit, Term::Ret);
+        let zero = self.s.m.i32(0);
+        let entry = self.s.entry;
+        self.s.m.set_phi(pl.k, vec![(zero, entry), (k1, latch)]);
+    }
+
     /// The console wave size.
     fn wave(&self) -> u32 {
         if self.x.native.wave64 { 64 } else { 32 }
@@ -6806,7 +6980,8 @@ impl<'a> Lower<'a> {
             // waves need not match the console's.
             let f = self.mesh_thread();
             let m = self.s.m.i32(self.wave() - 1);
-            return self.s.m.bin(self.s.entry, Bin::And, f, m);
+            let at = self.start();
+            return self.s.m.bin(at, Bin::And, f, m);
         }
         self.s.op(
             self.cur,
@@ -6906,7 +7081,7 @@ impl<'a> Lower<'a> {
         } else {
             match self.def_block.get(&v) {
                 // (a program input: there on entry)
-                None => self.s.entry,
+                None => self.start(),
                 Some(&d) if runs(d) => self.tail[d].unwrap_or(self.cur),
                 Some(_) => self.cur,
             }

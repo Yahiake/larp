@@ -1404,6 +1404,17 @@ mod gpu {
     /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
     /// where `dxil.dll` is. The heap handles it made.
     fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
+        let shader = mesh_emit(body, 32);
+        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
+        let _ = shader;
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        handles
+    }
+
+    /// The mesh program of [`mesh_handles_of`] with a console group of `threads`, translated
+    /// as `emit` does and validated where `dxil.dll` is.
+    fn mesh_emit(body: &[u32], threads: u32) -> HostShader {
         let mut words = vec![s_mov_b32(9, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(12, 8));
         // v_mbcnt_lo_u32_b32 v0, -1, 0
@@ -1436,7 +1447,7 @@ mod gpu {
             io: StageIo::Ms(crate::native::MeshIo {
                 outputs: Vec::new(),
                 clip_cntl: 0,
-                threads: 32,
+                threads,
                 max_vertices: 3,
                 max_primitives: 1,
                 topology: 2,
@@ -1453,14 +1464,58 @@ mod gpu {
         super::super::WIDENED.set(0);
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
-        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
-        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
-        assert!(!handles.is_empty(), "no heap handle made");
-        handles
+        shader
+    }
+
+    /// The host group a mesh program is declared with (PSV0).
+    fn declared_threads(dxil: &[u8]) -> Option<u32> {
+        let c = crate::dxbc::Container::parse(dxil).expect("container");
+        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
+        crate::dxbc::u32_at(psv, 4 + 36).ok()
+    }
+
+    /// Mesh programs in passes (`lower::mesh_group_of`): on an NVIDIA host of 32-lane waves,
+    /// [`mesh_emit`] with a console group of 128 is declared with 32 threads by default, each
+    /// running 4 passes, and validates; `LARP_MESH_GROUP=0` gives the form with 128 threads. A
+    /// console group of 32 keeps its form. On a host of 64-lane waves, and on a host of 32-lane
+    /// waves that is not NVIDIA's, the default is the form of `LARP_MESH_GROUP=0`, byte for byte.
+    #[test]
+    fn a_mesh_group_of_128_runs_in_passes_of_32_host_threads() {
+        let was = (
+            lower::TEST_HOST_WAVE32.replace(Some(true)),
+            lower::TEST_MESH_GROUP.replace(None),
+            lower::TEST_HOST_NVIDIA.replace(Some(true)),
+        );
+        let grouped = mesh_emit(&[], 128).dxil;
+        assert_eq!(declared_threads(&grouped), Some(32));
+        let plain32 = mesh_emit(&[], 32).dxil;
+        lower::TEST_MESH_GROUP.set(Some(false));
+        let off = mesh_emit(&[], 128).dxil;
+        assert_eq!(declared_threads(&off), Some(128));
+        assert_ne!(grouped, off);
+        // a console group of 32: not more threads than the host group
+        assert_eq!(mesh_emit(&[], 32).dxil, plain32);
+        // a host of 64-lane waves: as with the switch off
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        let wide_off = mesh_emit(&[], 128).dxil;
+        lower::TEST_MESH_GROUP.set(None);
+        let wide = mesh_emit(&[], 128).dxil;
+        assert_eq!(wide, wide_off);
+        assert_eq!(declared_threads(&wide), Some(128));
+        // a host of 32-lane waves that is not NVIDIA's: as with the switch off
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        lower::TEST_HOST_NVIDIA.set(Some(false));
+        let other = mesh_emit(&[], 128).dxil;
+        lower::TEST_MESH_GROUP.set(Some(false));
+        assert_eq!(mesh_emit(&[], 128).dxil, other);
+        assert_eq!(declared_threads(&other), Some(128));
+        lower::TEST_HOST_WAVE32.set(was.0);
+        lower::TEST_MESH_GROUP.set(was.1);
+        lower::TEST_HOST_NVIDIA.set(was.2);
     }
 
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the

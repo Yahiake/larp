@@ -135,4 +135,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     // The f16 narrowing's form (`emit/lower.rs`, `f16_short`).
     "LARP_F16_SHORT",
+    // Mesh programs in passes of a smaller host group (`emit/lower.rs`, `mesh_group_of`).
+    "LARP_MESH_GROUP",
 ];

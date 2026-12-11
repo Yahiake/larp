@@ -568,13 +568,9 @@ fn a_warm_skip_needs_every_variant_on_disk() {
     assert!(made.get(), "made without a blob of its own");
     assert_eq!(&*result.unwrap(), BLOB_B);
 
-    // The fallback's blob on disk as well: the pair is passed over now.
-    let drain = |store: &Store| {
-        let began = Instant::now();
-        while !store.pending.lock().unwrap().is_empty() {
-            assert!(began.elapsed() < HANG_GUARD, "the writer hung");
-        }
-    };
+    // The stage-less variant is made too, and its blob is kept for the next run:
+    // `on_disk` answers from the writer's queue as well as from the disk, so
+    // the pair's warm skip needs no wait on the writer.
     let (result, passed) = unless_on_disk(true, || {
         pipeline_in(
             Some(&store),
@@ -586,7 +582,9 @@ fn a_warm_skip_needs_every_variant_on_disk() {
     });
     assert!(!passed, "the fallback variant was not on disk either");
     assert_eq!(&*result.unwrap(), BLOB_B);
-    drain(&store);
+    assert!(store.on_disk(FALLBACK), "the fallback's blob is known to the store");
+
+    // Both variants are known: the pair is passed over without a make.
     let (result, passed) = unless_on_disk(true, || {
         pipeline_in(
             Some(&store),

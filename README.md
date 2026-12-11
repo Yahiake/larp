@@ -152,23 +152,24 @@ cargo build --release -p larp
 
 ### Building for a CPU without AVX-512
 
-Without a target flag, the build uses every instruction of the CPU that builds it. An `.exe` built on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th gen and newer) stops on an AVX2-only CPU with `0xC000001D` (invalid instruction) before it writes a log. Pin the AVX2 baseline when the build must also start on those CPUs:
+rustc targets generic x86-64 by default. If your build picks up host-native codegen instead — for example `$env:RUSTFLAGS = '-C target-cpu=native'`, or the same in a user-level `.cargo\config.toml` — the `.exe` uses every instruction of the CPU that builds it. Built that way on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th-gen desktop), it stops on an AVX2-only CPU with `0xC000001D` (invalid instruction) before it writes a log. Pin the AVX2 baseline when the build must also start on those CPUs:
 
 ```powershell
-$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+$previous = $env:RUSTFLAGS
+$env:RUSTFLAGS = "$previous -C target-cpu=x86-64-v3"
 cargo build --release -p larp
-Remove-Item Env:RUSTFLAGS
+$env:RUSTFLAGS = $previous
 ```
 
 `x86-64-v3` needs AVX2, BMI2 and FMA. Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has them. Changing `RUSTFLAGS` changes Cargo's fingerprints, so the next build without it recompiles the workspace.
 
-`tools\build-windows-intel.ps1` does the same for `larp.exe` and the diagnostics build:
+`tools\build-windows-x86-64-v3.ps1` does the same for `larp.exe` and the diagnostics build, for Intel and AMD CPUs alike:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-intel.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1
 ```
 
-It writes `target\intel-x86-64-v3\larp.exe` and `larp-diag.exe`. Copy them into `Larp\bin\`.
+It writes `target\x86-64-v3\larp.exe` and `larp-diag.exe`, and keeps the caller's `RUSTFLAGS`. Copy them into `Larp\bin\`.
 
 ### Running a source build in place
 

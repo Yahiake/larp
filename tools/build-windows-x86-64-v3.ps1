@@ -15,7 +15,12 @@
 # config-file rustflags (linker arguments, --cfg, ...) do not apply to its
 # builds. Flags supplied through the variables themselves are preserved (the
 # baseline is appended) and both variables are restored in `finally`; move a
-# config-file flag into RUSTFLAGS if a script build needs it.
+# config-file flag into RUSTFLAGS if a script build needs it. Target overrides
+# supplied that way do not combine cleanly with the appended baseline — a
+# feature enabled above x86-64-v3 survives it, a negation drops a baseline
+# feature, and a caller target-cpu is replaced — so remove them when the
+# artifact must run on every v3 CPU (README: Building for a CPU without
+# AVX-512).
 
 $ErrorActionPreference = 'Stop'
 

@@ -1041,10 +1041,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// above it ran, for an A/B measurement in one run; unset, `0` or anything
 /// else leaves every thread as the title made it.
 fn recording_priority() {
-    if crate::perf_flags::opt_record_priority() == 0 {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
         return;
     }
-    let want = record_priority_wanted();
+    let want = record_priority_wanted(mode);
     #[cfg(not(windows))]
     let _ = want;
     #[cfg(windows)]
@@ -1102,12 +1103,46 @@ fn recording_priority() {
 /// until the next frame-rate line.
 static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the recording threads are to run raised now ([`recording_priority`]).
-fn record_priority_wanted() -> bool {
-    match crate::perf_flags::opt_record_priority() {
+/// Whether the recording threads are to run raised now ([`recording_priority`]),
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]).
+fn record_priority_wanted(mode: u8) -> bool {
+    match mode {
         0 => false,
         1 => true,
         _ => RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::{RECORD_PRIORITY_PHASE, record_priority_wanted};
+    use std::sync::atomic::Ordering;
+
+    /// Runs `f` with the `ab` phase set to `phase`, then puts the phase back.
+    fn with_phase<R>(phase: bool, f: impl FnOnce() -> R) -> R {
+        let was = RECORD_PRIORITY_PHASE.swap(phase, Ordering::Relaxed);
+        let out = f();
+        RECORD_PRIORITY_PHASE.store(was, Ordering::Relaxed);
+        out
+    }
+
+    #[test]
+    fn unset_never_raises() {
+        assert!(!record_priority_wanted(0));
+        // The `ab` phase must not leak into a setting that does not ask for it.
+        assert!(with_phase(true, || !record_priority_wanted(0)));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1));
+        assert!(with_phase(false, || record_priority_wanted(1)));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!with_phase(false, || record_priority_wanted(2)));
+        assert!(with_phase(true, || record_priority_wanted(2)));
     }
 }
 

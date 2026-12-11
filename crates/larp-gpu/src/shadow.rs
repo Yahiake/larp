@@ -5594,7 +5594,8 @@ mod tests {
                     // Sparse 1..64 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }
@@ -5698,7 +5699,8 @@ mod tests {
                     // Sparse 1..64 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }

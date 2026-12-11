@@ -92,6 +92,28 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+/// Why a [`FreeSignal`] wait ended, from the condvar result: the wait ended
+/// with its predicate false (the generation moved past the starting epoch),
+/// or at the backoff deadline with the predicate still true.
+///
+/// Two limits matter, both verified by removing `notify_all` from
+/// `notify_up_to`: after a lost notification the generation has still moved
+/// (it is bumped before notifying), and `wait_timeout_while` rechecks the
+/// predicate when its inner wait times out, so it then still reports the
+/// predicate-false outcome. `WaitEnd` alone therefore cannot distinguish a
+/// prompt wake from a lost wake discovered at the deadline. The tests that
+/// prove a wake pair it with the bounded exit handshake in `ParkedWaiter`:
+/// the waiter parks far longer than the exit bound, so an exit received
+/// inside the bound can only have been ended by the predicate change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitEnd {
+    /// The wait ended with the predicate false: the generation had moved.
+    Freed,
+    /// The deadline expired with the predicate still true: the generation
+    /// had not moved, so nothing freed this wait's signal.
+    Timeout,
+}
+
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
 const SLOT: usize = 4 << 10;
@@ -898,27 +920,41 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
+    /// Waits up to `backoff` for the generation at `idx` to move past `epoch`,
+    /// calling `on_enter_wait` on the way into the wait, and reports which
+    /// happened via [`WaitEnd`]. A generation that has already moved at entry
+    /// is [`WaitEnd::Freed`] without waiting at all.
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
         epoch: u64,
         backoff: Duration,
         on_enter_wait: impl FnOnce(),
-    ) {
+    ) -> WaitEnd {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
         if self.generations[idx].load(Ordering::SeqCst) == epoch {
             on_enter_wait();
-            let (guard, _) = self
+            let (guard, timed_out) = self
                 .wait
                 .1
                 .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
+            if timed_out.timed_out() {
+                WaitEnd::Timeout
+            } else {
+                // Untimed-out means the loop saw the predicate false, i.e.
+                // the generation moved. (See [`WaitEnd`] for why this alone
+                // does not prove a *prompt* wake.)
+                debug_assert_ne!(self.generations[idx].load(Ordering::Acquire), epoch);
+                WaitEnd::Freed
+            }
         } else {
             drop(waiter);
             drop(guard);
+            WaitEnd::Freed
         }
     }
 }
@@ -973,7 +1009,7 @@ impl RefusalKind {
         }
     }
 
-    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
             Self::CpuSlots(n) => {
@@ -1046,9 +1082,10 @@ impl Drop for WaiterGuard<'_> {
 /// the pool budget or arena room is exhausted (`g_xmem_pager_lock` contention
 /// and core burn). Must be called AFTER dropping [`Locked`] and [`state()`].
 /// Wakes immediately when [`free_map`] advances the matching signal.
-fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
+fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) -> WaitEnd {
     if backoff.is_zero() {
-        return;
+        // No wait was taken, so nothing could have been freed for it.
+        return WaitEnd::Timeout;
     }
     let epoch = kind.epoch();
     let idx = kind.spin_index();
@@ -1066,13 +1103,16 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
     });
     REFUSAL_SPIN_ACTIVE.set(true);
     if !should_wait {
-        return;
+        // Still in the fast burst: nothing was waited for, so nothing was
+        // freed for it.
+        return WaitEnd::Timeout;
     }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait)
 }
 
-fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
-    backoff_refusal_with_hook(kind, backoff, || {});
+/// [`backoff_refusal_with_hook`] without the hook, reporting how the wait ended.
+fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) -> WaitEnd {
+    backoff_refusal_with_hook(kind, backoff, || {})
 }
 
 fn backoff_refusal(kind: RefusalKind) {
@@ -2006,6 +2046,16 @@ mod tests {
 
     const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
+    /// Bound on the waiter's exit handshake in [`ParkedWaiter::join`], the
+    /// mirror of the readiness handshake above. Waiters that must prove a
+    /// wake park for 10 seconds, far longer than this bound, so an exit
+    /// received within it can only have been ended by the predicate change
+    /// (a generation move), never by the backoff expiring; waiters that must
+    /// prove *no* wake park for 30-250 ms, far shorter, and exit by Timeout
+    /// inside the bound. A lost notification is thus a handshake timeout
+    /// panic here, not a silent pass at the waiter's own deadline.
+    const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
     impl RefusalKind {
         fn waiters(self) -> &'static AtomicUsize {
             match self {
@@ -2026,12 +2076,28 @@ mod tests {
 
     struct ParkedWaiter {
         kind: RefusalKind,
-        handle: Option<std::thread::JoinHandle<Duration>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        ended_rx: Option<std::sync::mpsc::Receiver<WaitEnd>>,
     }
 
     impl ParkedWaiter {
-        fn join(mut self) -> Duration {
-            self.handle.take().expect("waiter already joined").join().expect("waiter thread should join")
+        /// How this waiter's wait ended, received from the waiter thread
+        /// itself within [`WAIT_EXIT_TIMEOUT`]. For a waiter parked longer
+        /// than that bound, receiving [`WaitEnd::Freed`] proves a matching
+        /// `free_map` notification woke it promptly: its own deadline is
+        /// further away than the bound, and only the predicate change can
+        /// end the wait sooner (see [`WaitEnd`] for why the outcome alone,
+        /// without the bound, would not prove that). For a short-backoff
+        /// waiter, receiving [`WaitEnd::Timeout`] proves nothing freed it.
+        fn join(mut self) -> WaitEnd {
+            let ended_rx = self.ended_rx.take().expect("waiter already joined");
+            let ended = ended_rx
+                .recv_timeout(WAIT_EXIT_TIMEOUT)
+                .expect("parked waiter did not exit within WAIT_EXIT_TIMEOUT (lost wake, or waiter thread died)");
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            ended
         }
     }
 
@@ -2051,18 +2117,18 @@ mod tests {
     fn spawn_parked_waiter(kind: RefusalKind, backoff: Duration) -> ParkedWaiter {
         let waiters_before = kind.waiters().load(Ordering::SeqCst);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             reset_refusal_spin();
             for _ in 0..REFUSAL_SPIN_THRESHOLD {
-                backoff_refusal_with(kind, backoff);
+                let _ = backoff_refusal_with(kind, backoff);
             }
-            let wait_start = Instant::now();
-            backoff_refusal_with_hook(kind, backoff, move || {
+            let ended = backoff_refusal_with_hook(kind, backoff, move || {
                 let _ = ready_tx.send(());
             });
-            wait_start.elapsed()
+            let _ = ended_tx.send(ended);
         });
-        let waiter = ParkedWaiter { kind, handle: Some(handle) };
+        let waiter = ParkedWaiter { kind, handle: Some(handle), ended_rx: Some(ended_rx) };
         ready_rx
             .recv_timeout(WAIT_READY_TIMEOUT)
             .expect("waiter should reach condvar wait boundary before timeout");
@@ -2149,11 +2215,12 @@ mod tests {
         // boundary (that is what spawn_parked_waiter proves, with a bounded
         // setup timeout) and then leaves it.
         let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(30));
-        let waited = waiter.join();
+        let ended = waiter.join();
         assert_all_waiters_zero();
-        // The waiter was parked for the backoff and woken by its own timeout:
-        // the park is what is asserted, not how long it took.
-        let _ = waited;
+        // The park is asserted, and so is how it ended: nothing is freed here,
+        // so the wait must end by its own backoff expiring. A wake would mean
+        // the budget signal moved when nothing freed the budget.
+        assert_eq!(ended, WaitEnd::Timeout, "an unwoken park must end by its backoff expiring");
     }
 
     #[test]
@@ -2164,13 +2231,18 @@ mod tests {
         // Reaching the boundary is deterministic: spawn_parked_waiter waits
         // for the hook that fires on the way into the wait, and checks the
         // waiter count under the wait lock.
-        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(5));
+        let waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
         notify_freed(true, FreedSlots::default());
 
-        // The wake is the thread leaving: joining it is the assertion. Its own
-        // timeout is five seconds, so a lost wake is a hang this test reports
-        // as a failed join rather than a slow pass.
-        let _waited = waiter.join();
+        // The wake is what is asserted, and not just that the thread left: its
+        // own backoff is ten seconds, beyond the join's five-second exit
+        // bound, so a lost notify cannot pass by expiring. Receiving Freed
+        // inside the bound means the generation change ended the wait.
+        assert_eq!(
+            waiter.join(),
+            WaitEnd::Freed,
+            "notify_freed(true, _) must wake the parked budget waiter via the generation change"
+        );
         assert_all_waiters_zero();
     }
 
@@ -2209,7 +2281,7 @@ mod tests {
         let gpu_epoch_before = GPU_SLOT_FREE.epoch(0);
 
         let budget_waiters = RefusalKind::Budget.waiters().load(Ordering::SeqCst);
-        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
+        let cpu_slot_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
         let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_millis(250));
 
         // SAFETY: `map_a` holds a live 4 KiB allocation from `alloc_map` above.
@@ -2220,7 +2292,13 @@ mod tests {
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu_epoch_before, "CPU slot-only free must not advance GPU_SLOT_FREE");
         assert_eq!(CPU_SLOT_FREE.epoch(0), cpu_epoch_before + 1, "CPU slot-only free must advance CPU_SLOT_FREE");
 
-        let _ = cpu_slot_waiter.join();  // the wake is the waiter thread leaving
+        // The CPU-slot waiter must have been woken by that free: it is the
+        // matching kind for the signal the free advanced.
+        assert_eq!(
+            cpu_slot_waiter.join(),
+            WaitEnd::Freed,
+            "a CPU slot-only free must wake a parked CpuSlots(1) waiter"
+        );
 
         // The budget waiter is still parked: its epoch did not move and its waiter
         // count says it is in the wait, not out of it. Its own timeout ends it.
@@ -2229,7 +2307,13 @@ mod tests {
             budget_waiters + 1,
             "a slot-only free must leave the parked budget waiter waiting"
         );
-        let _ = budget_waiter.join();
+        // It was never woken, so it ends by its own backoff expiring: the same
+        // conclusion, from a second independent observation.
+        assert_eq!(
+            budget_waiter.join(),
+            WaitEnd::Timeout,
+            "a slot-only free must not wake the parked budget waiter"
+        );
 
         // Repeated slot churn on another thread inside the still-charged page must leave
         // the refusing thread's budget refusal streak throttled (not reset to 16 fresh retries).
@@ -2254,14 +2338,18 @@ mod tests {
         // Companion case: freeing the last live slot (`map_b`) empties the 64 KiB page,
         // lowers `g_mem_stream_pool_used`, advances `BUDGET_FREE`, and wakes a parked
         // budget waiter immediately.
-        let empty_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(5));
+        let empty_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
 
         // SAFETY: `map_b` holds the last live slot in the 64 KiB small page.
         unsafe { free_map(map_b.as_mut_ptr()) };
 
         assert_eq!(TEST_USED.load(Relaxed), 0, "emptying the small page must return charged bytes");
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1, "returning charged bytes must advance BUDGET_FREE");
-        let _ = empty_waiter.join();  // the wake is the waiter thread leaving
+        assert_eq!(
+            empty_waiter.join(),
+            WaitEnd::Freed,
+            "freeing the last slot must wake a parked budget waiter via the generation change"
+        );
 
         // With 128 KiB free again, the previously budget-refused 128 KiB map now succeeds.
         // SAFETY: valid 1-virtual-chunk 128 KiB map.
@@ -2316,7 +2404,7 @@ mod tests {
         let cpu2_epoch_before = CPU_SLOT_FREE.epoch(1);
         let gpu1_epoch_before = GPU_SLOT_FREE.epoch(0);
 
-        let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(5));
+        let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
         let gpu1_waiters = RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst);
         let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_millis(250));
 
@@ -2343,7 +2431,11 @@ mod tests {
         );
         assert!(CPU_SLOT_FREE.epoch(0) > cpu1_epoch_before, "CPU 1-slot churn must advance 1-slot CPU epoch");
 
-        let _ = cpu1_waiter.join();  // the wake is the waiter thread leaving
+        assert_eq!(
+            cpu1_waiter.join(),
+            WaitEnd::Freed,
+            "CPU 1-slot churn must wake a parked CpuSlots(1) waiter"
+        );
 
         // The GPU waiter is still parked: its epoch did not move and its waiter
         // count says it is in the wait, not out of it. Its own timeout ends it.
@@ -2352,7 +2444,11 @@ mod tests {
             gpu1_waiters + 1,
             "CPU 1-slot churn must leave the parked GpuSlots(1) waiter waiting"
         );
-        let _ = gpu1_waiter.join();
+        assert_eq!(
+            gpu1_waiter.join(),
+            WaitEnd::Timeout,
+            "CPU 1-slot churn must not wake the parked GpuSlots(1) waiter"
+        );
 
         // Still throttled means it parks again: the hook that runs on the way into
         // the wait says so, without a clock.
@@ -2362,13 +2458,17 @@ mod tests {
 
         // Relevant slot free: releasing 1 GPU slot keeps `used` unchanged yet wakes
         // `GpuSlots(1)` promptly and lets the mixed map succeed.
-        let gpu_slot_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(5));
+        let gpu_slot_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(10));
         // SAFETY: `gpu_pinned_b` holds a live 4 KiB GPU slot.
         unsafe { free_map(gpu_pinned_b.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before);
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu1_epoch_before + 1);
-        let _ = gpu_slot_wake.join();  // the wake is the waiter thread leaving
+        assert_eq!(
+            gpu_slot_wake.join(),
+            WaitEnd::Freed,
+            "freeing a GPU slot must wake a parked GpuSlots(1) waiter"
+        );
         // SAFETY: valid mixed map; now succeeds using the 64 KiB headroom + freed GPU slot.
         assert!(unsafe { alloc_map(mixed.as_mut_ptr()) });
         assert_eq!(TEST_USED.load(Relaxed), (3 * PAGE) as u64);
@@ -2386,13 +2486,17 @@ mod tests {
 
         let budget_epoch_before_empty = BUDGET_FREE.epoch(0);
         let gpu_epoch_before_empty = GPU_SLOT_FREE.epoch(0);
-        let budget_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(5));
+        let budget_wake = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_secs(10));
         // SAFETY: `cpu_pinned` holds all live slots of the CPU small page.
         unsafe { free_map(cpu_pinned.as_mut_ptr()) };
         assert_eq!(TEST_USED.load(Relaxed), PAGE as u64);
         assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before_empty + 1);
         assert_eq!(GPU_SLOT_FREE.epoch(0), gpu_epoch_before_empty + 1);
-        let _ = budget_wake.join();  // the wake is the waiter thread leaving
+        assert_eq!(
+            budget_wake.join(),
+            WaitEnd::Freed,
+            "freeing budget headroom must wake a parked GpuSlots(1) waiter"
+        );
         // SAFETY: valid mixed map; now succeeds with 128 KiB budget headroom.
         assert!(unsafe { alloc_map(mixed.as_mut_ptr()) });
         assert_eq!(TEST_USED.load(Relaxed), (3 * PAGE) as u64);

@@ -974,6 +974,18 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Whether `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) runs as translated: on an AMD
+/// host lowering for its 64-lane waves (the default there), which run the console's wave64
+/// program as the console does. The `-O3` replacement, written for NVIDIA's 32-lane waves
+/// (#1201), costs about 1.8 ms a frame there against about 0.3 ms for the translation, with
+/// the same shadows. `LARP_NVIDIA_SHADOW_REPLACE=1`/`o3`/`on`/`od` keeps the replacement.
+fn amd_wave64_translates(env_override: Option<&str>, is_amd: bool, host_wave32: bool) -> bool {
+    let keep = env_override
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "o3" | "on" | "od"));
+    is_amd && !host_wave32 && !keep
+}
+
 /// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
 /// already initialized. Offline `larp translate` runs without a host device and
 /// must not lazily initialize D3D12 here, because host creation mutates the
@@ -997,6 +1009,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+        let amd = crate::host::initialized(crate::host::host_cell()).is_some_and(|h| h.is_amd());
+        if amd_wave64_translates(env.as_deref(), amd, larp_shader::emit::host_uses_wave32()) {
+            tracing::info!(
+                hash,
+                "shader replacement not used on AMD with 64-lane waves: the translation runs as the console's (LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
+            );
+            return None;
+        }
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
@@ -1311,7 +1331,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, amd_wave64_translates, nvidia_shadow_policy};
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -1411,6 +1431,21 @@ mod tests {
         assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
         assert_eq!(stage, "compute");
         assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
+    }
+
+    #[test]
+    fn cascades_run_translated_on_amd_wave64_only() {
+        assert!(amd_wave64_translates(None, true, false));
+        assert!(amd_wave64_translates(Some("auto"), true, false));
+        assert!(amd_wave64_translates(Some("0"), true, false));
+        // AMD lowering for 32-lane waves (`LARP_HOST_WAVE=32` on the AMD release line), and other
+        // vendors: unchanged.
+        assert!(!amd_wave64_translates(None, true, true));
+        assert!(!amd_wave64_translates(None, false, false));
+        // The override keeps the replacement.
+        for keep in ["1", "o3", "ON", " od "] {
+            assert!(!amd_wave64_translates(Some(keep), true, false), "{keep}");
+        }
     }
 
     #[test]

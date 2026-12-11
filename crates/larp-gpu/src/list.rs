@@ -1040,6 +1040,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// every frame-rate line of the log, which then says which way the frames
 /// above it ran, for an A/B measurement in one run; unset, `0` or anything
 /// else leaves every thread as the title made it.
+///
+/// The `ab` switch is lazy per thread, like the raise itself: a thread
+/// follows at its next list reset, so one that stops recording while
+/// raised stays at `HIGHEST` into the next (`off`) segment until it next
+/// resets a list. The segments are therefore not perfectly clean — a
+/// thread that went quiet mid-segment carries its raised priority over
+/// the boundary — and an `ab` table should be read with that in mind
+/// (the same caveat #3751 documented for its off windows).
 fn recording_priority() {
     let mode = crate::perf_flags::opt_record_priority();
     if mode == 0 {

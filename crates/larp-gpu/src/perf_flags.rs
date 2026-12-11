@@ -80,7 +80,7 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
 /// else) leaves them as the title made them.
 pub(crate) fn opt_record_priority() -> u8 {
     *RECORD_PRIORITY.get_or_init(|| {
-        let mode = record_priority_mode(std::env::var("LARP_OPT_RECORD_PRIORITY").ok().as_deref());
+        let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
         tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
         mode
     })
@@ -96,12 +96,19 @@ pub(crate) fn record_priority_if_read() -> u8 {
     RECORD_PRIORITY.get().copied().unwrap_or(0)
 }
 
-/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for: see
-/// [`opt_record_priority`].
-fn record_priority_mode(value: Option<&str>) -> u8 {
-    match value.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => 1,
-        Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
+/// shared switch parser (`larp_core::switch::word_in`): the listed words
+/// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
+/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// See [`opt_record_priority`].
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match larp_core::switch::word_in(
+        "LARP_OPT_RECORD_PRIORITY",
+        value,
+        &["0", "off", "1", "on", "ab"],
+    ) {
+        Some("1" | "on") => 1,
+        Some("ab") => 2,
         _ => 0,
     }
 }
@@ -144,7 +151,7 @@ mod tests {
             (Some("ab"), 2),
             (Some("AB\r\n"), 2),
         ] {
-            assert_eq!(record_priority_mode(v), mode, "{v:?}");
+            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
         }
     }
 }

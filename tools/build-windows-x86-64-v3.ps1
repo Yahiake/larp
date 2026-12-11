@@ -42,18 +42,20 @@ try {
     # Cargo hands each encoded argument to rustc as its own argument, so `-C`
     # and its value are two arguments in the encoded form.
     $baseline = "-C${encodedSeparator}target-cpu=x86-64-v3"
-    if ([string]::IsNullOrEmpty($previousEncodedRustflags)) {
-        $env:CARGO_ENCODED_RUSTFLAGS = $baseline
-        # Keep RUSTFLAGS free of a target-cpu of its own: Cargo ignores it while
-        # the encoded variable is set, and a stale one would confuse the next
-        # plain build.
-        if (-not [string]::IsNullOrEmpty($previousRustflags)) {
-            $env:RUSTFLAGS = $previousRustflags
-        } else {
-            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-        }
-    } else {
+    if (-not [string]::IsNullOrEmpty($previousEncodedRustflags)) {
+        # The caller uses the encoded form: append to it, so what they set
+        # still reaches rustc.
         $env:CARGO_ENCODED_RUSTFLAGS = "$previousEncodedRustflags$encodedSeparator$baseline"
+    } else {
+        # No encoded flags: RUSTFLAGS is what Cargo reads, so the baseline is
+        # appended there and the encoded variable stays unset - setting it
+        # would make Cargo ignore the caller's RUSTFLAGS for both builds.
+        if ([string]::IsNullOrEmpty($previousRustflags)) {
+            $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+        } else {
+            $env:RUSTFLAGS = "$previousRustflags -C target-cpu=x86-64-v3"
+        }
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     }
 
     New-Item -ItemType Directory -Force -Path $out | Out-Null

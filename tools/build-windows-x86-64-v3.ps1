@@ -32,12 +32,29 @@ if ($env:CARGO_BUILD_TARGET) {
 $target = Join-Path $releaseDir 'larp.exe'
 
 $previousRustflags = $env:RUSTFLAGS
+$previousEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+# Cargo prefers CARGO_ENCODED_RUSTFLAGS over RUSTFLAGS, so the baseline has to
+# go where Cargo actually reads it. Cargo's encoded form separates arguments
+# with the unit separator, 0x1f, instead of spaces.
+$encodedSeparator = [string][char]0x1f
 Push-Location $root
 try {
-    # Keep any flags the caller already set, and pin the baseline last so an
-    # inherited target-cpu cannot override it.
-    $env:RUSTFLAGS = (@($previousRustflags, '-C target-cpu=x86-64-v3') |
-        Where-Object { $_ }) -join ' '
+    # Cargo hands each encoded argument to rustc as its own argument, so `-C`
+    # and its value are two arguments in the encoded form.
+    $baseline = "-C${encodedSeparator}target-cpu=x86-64-v3"
+    if ([string]::IsNullOrEmpty($previousEncodedRustflags)) {
+        $env:CARGO_ENCODED_RUSTFLAGS = $baseline
+        # Keep RUSTFLAGS free of a target-cpu of its own: Cargo ignores it while
+        # the encoded variable is set, and a stale one would confuse the next
+        # plain build.
+        if (-not [string]::IsNullOrEmpty($previousRustflags)) {
+            $env:RUSTFLAGS = $previousRustflags
+        } else {
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        }
+    } else {
+        $env:CARGO_ENCODED_RUSTFLAGS = "$previousEncodedRustflags$encodedSeparator$baseline"
+    }
 
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 
@@ -57,7 +74,12 @@ try {
         ForEach-Object { '{0}  {1:N0} bytes  {2}' -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
 }
 finally {
-    if ($null -eq $previousRustflags) {
+    if ([string]::IsNullOrEmpty($previousEncodedRustflags)) {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedRustflags
+    }
+    if ([string]::IsNullOrEmpty($previousRustflags)) {
         Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     } else {
         $env:RUSTFLAGS = $previousRustflags

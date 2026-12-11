@@ -161,7 +161,16 @@ cargo build --release -p larp
 $env:RUSTFLAGS = $previous
 ```
 
-`x86-64-v3` needs AVX2, BMI2 and FMA. Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has them. Changing `RUSTFLAGS` changes Cargo's fingerprints, so the next build without it recompiles the workspace.
+Cargo reads `CARGO_ENCODED_RUSTFLAGS` in preference to `RUSTFLAGS`, so if you already set it, append the flag there instead. Each Cargo-encoded argument is separated by the unit separator `0x1f` (`[char]0x1f` in PowerShell), and `-C` and its value are two arguments:
+
+```powershell
+$sep = [char]0x1f
+$baseline = "-C${sep}target-cpu=x86-64-v3"
+$env:CARGO_ENCODED_RUSTFLAGS =
+    if ($env:CARGO_ENCODED_RUSTFLAGS) { "$env:CARGO_ENCODED_RUSTFLAGS$sep$baseline" } else { $baseline }
+```
+
+`x86-64-v3` needs AVX2, BMI2 and FMA. Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has them. Changing the rustc flags changes Cargo's fingerprints, so the next build without them recompiles the workspace.
 
 `tools\build-windows-x86-64-v3.ps1` does the same for `larp.exe` and the diagnostics build, for Intel and AMD CPUs alike:
 

@@ -1031,8 +1031,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
 /// in the city) the scheduler lets any ready job thread go first, and the
 /// long recording tasks at the end of a frame wait. Measured there
-/// (RTX 3080, A/B/A/B, frame time against draws): 2.3 ms less a frame
-/// (+-0.45). Only the recording threads are touched: a thread already at
+/// (RTX 3080), two distinct runs: an A/B/A/B run reading frame time
+/// against draws gave 2.3 ms less a frame (+-0.45), and the later city
+/// `ab`-mode run gave -3.6 ms (+-0.5) on 8 cores and -6.1 ms (+-0.5) on
+/// 6 cores. Different scenes and protocols, same direction: the gain is
+/// in the holes between submissions, with GPU busy unchanged. Only the recording threads are touched: a thread already at
 /// `HIGHEST` or above (the render thread) is left as it is, and nothing is
 /// ever lowered below where it was.
 ///
@@ -1053,7 +1056,7 @@ fn recording_priority() {
     if mode == 0 {
         return;
     }
-    let want = record_priority_wanted(mode);
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
     #[cfg(not(windows))]
     let _ = want;
     #[cfg(windows)]
@@ -1112,45 +1115,40 @@ fn recording_priority() {
 static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether the recording threads are to run raised now ([`recording_priority`]),
-/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]).
-fn record_priority_wanted(mode: u8) -> bool {
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]) at `ab`
+/// phase `phase`. Pure — the caller loads the phase from
+/// `RECORD_PRIORITY_PHASE` — so the tests below pass a phase instead of
+/// mutating shared state and cannot race each other under the parallel
+/// test runner.
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
     match mode {
         0 => false,
         1 => true,
-        _ => RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+        _ => phase,
     }
 }
 
 #[cfg(test)]
 mod record_priority_tests {
-    use super::{RECORD_PRIORITY_PHASE, record_priority_wanted};
-    use std::sync::atomic::Ordering;
-
-    /// Runs `f` with the `ab` phase set to `phase`, then puts the phase back.
-    fn with_phase<R>(phase: bool, f: impl FnOnce() -> R) -> R {
-        let was = RECORD_PRIORITY_PHASE.swap(phase, Ordering::Relaxed);
-        let out = f();
-        RECORD_PRIORITY_PHASE.store(was, Ordering::Relaxed);
-        out
-    }
+    use super::record_priority_wanted;
 
     #[test]
     fn unset_never_raises() {
-        assert!(!record_priority_wanted(0));
         // The `ab` phase must not leak into a setting that does not ask for it.
-        assert!(with_phase(true, || !record_priority_wanted(0)));
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
     }
 
     #[test]
     fn on_always_raises() {
-        assert!(record_priority_wanted(1));
-        assert!(with_phase(false, || record_priority_wanted(1)));
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
     }
 
     #[test]
     fn ab_follows_the_frame_rate_lines() {
-        assert!(!with_phase(false, || record_priority_wanted(2)));
-        assert!(with_phase(true, || record_priority_wanted(2)));
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
     }
 }
 

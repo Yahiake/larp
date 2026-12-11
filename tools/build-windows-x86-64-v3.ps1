@@ -9,6 +9,13 @@
 #
 # Needs Rust stable, the Visual Studio 2022 C++ Build Tools and dxc.exe from
 # the Windows 10/11 SDK, the same as a normal build.
+#
+# Note: Cargo gives CARGO_ENCODED_RUSTFLAGS, then RUSTFLAGS, precedence over
+# build.rustflags from config files, so while this script has one of them set,
+# config-file rustflags (linker arguments, --cfg, ...) do not apply to its
+# builds. Flags supplied through the variables themselves are preserved (the
+# baseline is appended) and both variables are restored in `finally`; move a
+# config-file flag into RUSTFLAGS if a script build needs it.
 
 $ErrorActionPreference = 'Stop'
 

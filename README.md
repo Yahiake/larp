@@ -172,6 +172,8 @@ $env:CARGO_ENCODED_RUSTFLAGS =
 
 `x86-64-v3` needs AVX2, BMI2 and FMA. Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has them. Changing the rustc flags changes Cargo's fingerprints, so the next build without them recompiles the workspace.
 
+One consequence of setting either variable (the manual recipe above and the script below both do): Cargo gives `CARGO_ENCODED_RUSTFLAGS` precedence over `RUSTFLAGS`, and either over `build.rustflags` set in a config file. While one of the variables is set, rustflags from config files — this repo's `.cargo\config.toml` or a user-level one, including linker arguments and `--cfg` flags — therefore do not reach rustc for those builds. Flags already in the variables themselves are preserved (the baseline is appended to them) and both variables are restored afterwards; a flag that lives only in a config file must be moved into `RUSTFLAGS` (or the encoded variable) for such a build, or it applies again only from the next build without them.
+
 `tools\build-windows-x86-64-v3.ps1` does the same for `larp.exe` and the diagnostics build, for Intel and AMD CPUs alike:
 
 ```powershell

@@ -1138,37 +1138,83 @@ fn typeless(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
 }
 
-/// Records the call's barriers with the entries [`zeroes`] picked sent to
-/// RENDER_TARGET, clears what those name to zero, and takes them on to the
-/// layout the title named.
-fn zero_textures(list: &HostList, read: &Read) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static CLEARED: AtomicU64 = AtomicU64::new(0);
-    let mut first = read.textures.clone();
-    let mut then = Vec::with_capacity(read.zeroed.len());
-    for &i in &read.zeroed {
-        let t = read.textures[i];
-        first[i].layout[1] = LAYOUT_RENDER_TARGET;
-        first[i].access[1] = ACCESS_RENDER_TARGET;
-        first[i].sync[1] = SYNC_RENDER_TARGET;
+/// The batches [`zero_textures`] records: the call's entries with each
+/// picked entry (one per resource and subresource range) sent to
+/// RENDER_TARGET in place, the clears' entries, and the transitions back.
+///
+/// A picked entry's own later entries in the same call naming the same
+/// resource and range are dropped from the first batch: the resource is
+/// in RENDER_TARGET then, not in the layout the picked entry named, so
+/// recording them there would transition it out of RENDER_TARGET before
+/// the clear (and from a layout it is not in). They collapse into the
+/// picked entry: cleared once in RENDER_TARGET, then restored straight
+/// to the last such entry's layout — the layout the title's chain ends
+/// in. Different subresource ranges of one resource are different
+/// states and never collapse into each other.
+fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
+    let mut cleared: Vec<usize> = Vec::new();
+    let mut dropped = vec![false; textures.len()];
+    let mut then = Vec::with_capacity(zeroed.len());
+    for &i in zeroed {
+        let t = textures[i];
+        if cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
+            continue;
+        }
+        cleared.push(i);
+        // The last entry naming this resource and range: its layout is
+        // where the chain ends, so it is where the restore lands.
+        let last = (i..textures.len())
+            .rev()
+            .find(|&j| textures[j].resource == t.resource && textures[j].sub == t.sub)
+            .unwrap_or(i);
+        let fin = textures[last];
         then.push(Texture {
-            sync: [SYNC_RENDER_TARGET, t.sync[1]],
-            access: [ACCESS_RENDER_TARGET, t.access[1]],
-            layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+            sync: [SYNC_RENDER_TARGET, fin.sync[1]],
+            access: [ACCESS_RENDER_TARGET, fin.access[1]],
+            layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
             resource: t.resource,
             sub: t.sub,
             flags: 0,
         });
+        for j in i + 1..=last {
+            if textures[j].resource == t.resource && textures[j].sub == t.sub {
+                dropped[j] = true;
+            }
+        }
     }
+    let mut first = Vec::with_capacity(textures.len());
+    for (idx, t) in textures.iter().enumerate() {
+        if dropped[idx] {
+            continue;
+        }
+        let mut e = *t;
+        if cleared.contains(&idx) {
+            e.layout[1] = LAYOUT_RENDER_TARGET;
+            e.access[1] = ACCESS_RENDER_TARGET;
+            e.sync[1] = SYNC_RENDER_TARGET;
+        }
+        first.push(e);
+    }
+    (first, then, cleared)
+}
+
+/// Records the call's barriers with the entries [`zeroes`] picked sent to
+/// RENDER_TARGET, clears what those name to zero, and takes them on to the
+/// layout the title named (see [`zeroed_batch`] for a resource the call
+/// names again after a picked entry).
+fn zero_textures(list: &HostList, read: &Read) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CLEARED: AtomicU64 = AtomicU64::new(0);
+    let (first, then, cleared) = zeroed_batch(&read.textures, &read.zeroed);
     record(&list.list7, &read.kept, &first);
-    for &i in &read.zeroed {
+    for &i in &cleared {
         let t = &read.textures[i];
         // SAFETY: the texture is borrowed from `read.copies`, live for the call.
         let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
         clear_range(&list.list7, texture, t.sub);
     }
     record(&list.list7, &[], &then);
-    if CLEARED.fetch_add(read.zeroed.len() as u64, Relaxed) == 0 {
+    if CLEARED.fetch_add(cleared.len() as u64, Relaxed) == 0 {
         tracing::info!(
             "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
              discard leaves it (said once)"
@@ -1883,5 +1929,64 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    fn tex(resource: usize, sub: u32, from: u32, to: u32, flags: u32) -> Texture {
+        Texture {
+            sync: [from, to],
+            access: [from, to],
+            layout: [from, to],
+            resource: resource as *mut core::ffi::c_void,
+            sub: [sub, 0, 0, 0, 0, 0],
+            flags,
+        }
+    }
+
+    /// A resource named again after its discard-into-read entry: cleared
+    /// once in RENDER_TARGET, the intermediate entries dropped (they would
+    /// transition it out of RENDER_TARGET, from a layout it is not in),
+    /// and restored straight to the layout its last entry names.
+    /// Unrelated entries pass through untouched; a different subresource
+    /// range of the same resource never collapses.
+    #[test]
+    fn a_resource_named_twice_is_cleared_once_and_restored_to_its_final_layout() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, 4, 0),
+            tex(0x1000, 0, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
+            tex(0x1000, 1, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert_eq!(cleared, [0], "one clear, at the picked entry");
+        assert_eq!(first.len(), 3, "both later same-range entries dropped, the rest kept");
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[0].access[1], ACCESS_RENDER_TARGET);
+        assert_eq!(first[0].sync[1], SYNC_RENDER_TARGET);
+        assert_eq!(first[1].resource as usize, 0x2000, "the unrelated entry passes through");
+        assert_eq!(first[1].layout, textures[2].layout);
+        assert_eq!(first[2].sub, textures[4].sub, "another subresource range is not collapsed");
+        assert_eq!(first[2].layout, textures[4].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ], "restored to the final layout");
+        assert_eq!(then[0].sync[1], textures[3].sync[1]);
+        assert_eq!(then[0].access[1], textures[3].access[1]);
+    }
+
+    /// The common case is unchanged: a picked entry named nowhere else is
+    /// retargeted, cleared, and restored to its own layout.
+    #[test]
+    fn a_resource_named_once_keeps_its_whole_batch() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        assert_eq!(cleared, [0]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].layout, textures[1].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
     }
 }

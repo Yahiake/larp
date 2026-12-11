@@ -1289,12 +1289,14 @@ fn typeless(format: u32) -> bool {
 /// to the last such entry's layout — the layout the title's chain ends
 /// in.
 ///
-/// A later entry of the same resource whose range overlaps the picked
-/// entry's without being equal to it leaves the batch as the title
-/// stated, with no clear ([`ranges_overlap`]): recording it against the
-/// resource the clear has put in RENDER_TARGET would name a state it is
-/// no longer in, and its own after layout could move the overlapping
-/// part out of RENDER_TARGET before the clear.
+/// An entry of the same resource, earlier or later, whose range overlaps
+/// the picked entry's without being equal to it leaves the batch as the
+/// title stated, with no clear ([`ranges_overlap`]): recording it against
+/// the resource the clear has put in RENDER_TARGET would name a state it
+/// is no longer in, and its own after layout could move the overlapping
+/// part out of RENDER_TARGET before the clear. The check is symmetric, so
+/// when both overlapping entries are picked neither is injected and the
+/// whole conflicting set stands as the title stated it.
 fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
     let mut cleared: Vec<usize> = Vec::new();
     let mut dropped = vec![false; textures.len()];
@@ -1304,9 +1306,14 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Te
         if cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
             continue;
         }
-        if (i + 1..textures.len()).any(|j| {
-            textures[j].resource == t.resource && textures[j].sub != t.sub && ranges_overlap(t.sub, textures[j].sub)
-        }) {
+        if (0..textures.len())
+            .filter(|&j| j != i)
+            .any(|j| {
+                textures[j].resource == t.resource
+                    && textures[j].sub != t.sub
+                    && ranges_overlap(t.sub, textures[j].sub)
+            })
+        {
             continue;
         }
         cleared.push(i);
@@ -2631,6 +2638,52 @@ mod tests {
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].layout, textures[0].layout);
         assert_eq!(first[1].layout, textures[1].layout);
+    }
+
+    /// Both overlapping entries picked: a whole range and a single
+    /// subresource of one resource, both discarded into a read layout.
+    /// The first sees the later overlap and the second sees the earlier
+    /// one, so neither is injected — no clear, no restore, and every
+    /// barrier stands as the title stated it ([`zeroed_batch`]).
+    #[test]
+    fn both_overlapping_entries_in_the_set_leave_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[0, 1]);
+        assert!(cleared.is_empty(), "the overlap leaves no clear");
+        assert!(then.is_empty(), "the overlap leaves no restore");
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout, "the batch is as the title stated it");
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    /// A picked entry whose overlapping range comes first and is no
+    /// candidate itself: the symmetric check still sees it, so the batch
+    /// stays as the title stated it.
+    #[test]
+    fn an_overlapping_earlier_range_leaves_the_batch_as_the_title_stated() {
+        let textures = [
+            ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+        ];
+        let (first, then, cleared) = zeroed_batch(&textures, &[1]);
+        assert!(cleared.is_empty(), "the earlier overlap leaves no clear");
+        assert!(then.is_empty(), "the earlier overlap leaves no restore");
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout, "the batch is as the title stated it");
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
     }
 
     /// When the clears' view slots cannot be reserved, the injection drops:

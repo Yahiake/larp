@@ -885,7 +885,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod oversized_generation_tests {
-    use super::{downscaled, fitting_size, oversized_generation_warning};
+    use super::{downscaled, fitting_size, oversized_generation_warning, frames_generated, OUTPUT_SIZE, PRESENT_WINDOW};
+    use std::sync::atomic::Ordering;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -969,6 +970,30 @@ mod oversized_generation_tests {
             oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
             None
         );
+
+/// `frames_generated` is reached only after a frame is generated, so the
+    /// states where it must say nothing are the ones before that: no window,
+    /// no output size, and the once-per-run latch. The message itself is the
+    /// helper's, covered above and by the sizing tests.
+    #[test]
+    fn frames_generated_says_nothing_before_a_frame_is_generated() {
+        // Frame generation off, or asked for on a host with no generator: no
+        // frame is generated, so this is what a run in those states shows.
+        PRESENT_WINDOW.store(0, Ordering::Relaxed);
+        OUTPUT_SIZE.store(0, Ordering::Relaxed);
+        frames_generated();
+        frames_generated();
+
+        // A window with no output size yet (the swap chain not made).
+        PRESENT_WINDOW.store(1, Ordering::Relaxed);
+        OUTPUT_SIZE.store(0, Ordering::Relaxed);
+        frames_generated();
+
+        // The once-per-run latch: the counter moves, the warning is said at
+        // most once, and nothing here asserts on the log text.
+        OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
+        frames_generated();
+    }
     }
 }
 

@@ -1177,20 +1177,33 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
+        let used_before = t.used();
+        let mut freed_slots = FreedSlots::default();
         for i in (0..done).rev() {
             let s = size(i);
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                let _ = st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                freed_slots.merge(st.unslot(&t, at, slots_for(s), "a refused map's hand-out back"));
             } else {
+                // A block handed out in this call was never charged to the
+                // title's count (that happens only on success, below), so
+                // giving it back changes no used-based signal: the delta
+                // below, not this, decides the budget wake.
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        let freed_budget = t.used() < used_before;
         add(REFUSED_MAPS, 1);
         drop(g);
         drop(t);
+        // Rolling back can return charged bytes (a temporary small page
+        // emptied on the way back) and slot runs a parked waiter can now
+        // use. Wake exactly as `free_map` does for what actually came
+        // back, or those waiters sleep out their backoff despite room
+        // now existing.
+        notify_freed(freed_budget, freed_slots);
         backoff_refusal(refusal_kind);
         return false;
     }
@@ -2408,6 +2421,17 @@ mod tests {
         let gpu1_waiters = RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst);
         let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_millis(250));
 
+        // Rebuild this thread's GpuSlots(1) streak against the current GPU
+        // epoch. The mixed refusals above each rolled back a temporary page,
+        // returning charged bytes: that advances GPU_SLOT_FREE (budget freed
+        // wakes every class) and legitimately restarted the streak at the
+        // last rollback. Direct refusals against the now-static epoch build
+        // it again (a throttled call parks 1 ms; no duration is asserted),
+        // so the churn below is what the streak assertion after it judges.
+        for _ in 0..REFUSAL_SPIN_THRESHOLD + 1 {
+            let _ = backoff_refusal_with(RefusalKind::GpuSlots(1), Duration::from_millis(1));
+        }
+
         // Churning the single remaining slot on the pinned CPU page must wake 1-slot CPU
         // waiters without waking or resetting the mixed map's `GpuSlots(1)` refusal streak.
         let mut map_churn = single_virtual_map(SLOT as u64);
@@ -2504,6 +2528,76 @@ mod tests {
         // SAFETY: clean up all live maps.
         unsafe {
             free_map(mixed.as_mut_ptr());
+            free_map(gpu_pinned_b.as_mut_ptr());
+            free_map(gpu_pinned_a.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    /// A refused map's rollback is a release like [`free_map`]: when it
+    /// empties the temporary small page it took for an early chunk, the
+    /// charged bytes come back and parked waiters must be woken, not left
+    /// to sleep out their backoff despite room existing again.
+    #[test]
+    fn partial_handout_rollback_wakes_waiters_it_makes_room_for() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        // 3 pages (192 KiB) budget: 1 CPU page (15/16 slots pinned) + 1 GPU
+        // page (16/16 slots pinned) leaves 64 KiB of headroom and 1 free
+        // CPU slot. As in the mixed-map test above.
+        let _arena = TestArena::open(6, (3 * PAGE) as u64);
+
+        let mut cpu_pinned = single_virtual_map((15 * SLOT) as u64);
+        let mut gpu_pinned_a = single_physical_map((15 * SLOT) as u64);
+        let mut gpu_pinned_b = single_physical_map(SLOT as u64);
+        // SAFETY: valid single-chunk maps for the duration of each call.
+        assert!(unsafe { alloc_map(cpu_pinned.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_a.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_b.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Mixed map: 8 KiB virtual (2 CPU slots) + 4 KiB physical (1 GPU
+        // slot). The 2-slot CPU chunk cannot fit in the 1 free CPU slot, so
+        // it takes a temporary CPU page (the 64 KiB headroom); the GPU
+        // chunk then hits the budget cap and the hand-out rolls back,
+        // emptying that temporary page again.
+        let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
+
+        let budget_epoch_before = BUDGET_FREE.epoch(0);
+        let cpu2_epoch_before = CPU_SLOT_FREE.epoch(1);
+        let budget_waiter = spawn_parked_waiter(RefusalKind::Budget, Duration::from_secs(10));
+        let cpu2_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(2), Duration::from_secs(10));
+
+        reset_refusal_spin();
+        // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+
+        // The rollback returned the temporary page whole: charged bytes
+        // came back, BUDGET_FREE and the 2-slot CPU run each advanced by
+        // one generation, and both parked waiters were woken by it (their
+        // own 10-second backoffs are beyond the exit bound, so a lost wake
+        // would fail the joins, not pass after expiring).
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "rollback must return the temporary page");
+        assert_eq!(BUDGET_FREE.epoch(0), budget_epoch_before + 1, "rollback returning charged bytes must advance BUDGET_FREE");
+        assert_eq!(CPU_SLOT_FREE.epoch(1), cpu2_epoch_before + 1, "rollback returning budget headroom must advance the 2-slot CPU epoch");
+        assert_eq!(
+            budget_waiter.join(),
+            WaitEnd::Freed,
+            "a partial-handout rollback that returns charged bytes must wake a parked budget waiter"
+        );
+        assert_eq!(
+            cpu2_waiter.join(),
+            WaitEnd::Freed,
+            "a partial-handout rollback that returns charged bytes must wake a parked CpuSlots(2) waiter"
+        );
+
+        // SAFETY: clean up all live maps.
+        unsafe {
+            free_map(cpu_pinned.as_mut_ptr());
             free_map(gpu_pinned_b.as_mut_ptr());
             free_map(gpu_pinned_a.as_mut_ptr());
         }

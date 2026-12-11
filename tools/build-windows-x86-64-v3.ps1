@@ -1,4 +1,4 @@
-# Builds larp.exe and larp-diag.exe for every x64 CPU with AVX2 (x86-64-v3).
+# Builds larp.exe and larp-diag.exe for x86-64-v3-capable x64 CPUs.
 # Use this when the build machine has AVX-512 (Ryzen 7000 and newer, Intel 11th
 # gen desktop) but the game must also start on an AVX2-only CPU (Intel 4th to
 # 10th gen, AMD Zen 3 and older). A build made with host-native codegen stops on
@@ -67,12 +67,12 @@ try {
 
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 
-    Write-Host 'Building larp.exe for x86-64-v3 (AVX2)...'
+    Write-Host 'Building larp.exe for x86-64-v3...'
     cargo build --release -p larp
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Copy-Item -LiteralPath $target -Destination (Join-Path $out 'larp.exe') -Force
 
-    Write-Host 'Building larp-diag.exe for x86-64-v3 (AVX2, diagnostics)...'
+    Write-Host 'Building larp-diag.exe for x86-64-v3 (diagnostics)...'
     cargo build --release -p larp --features diagnostics
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Copy-Item -LiteralPath $target -Destination (Join-Path $out 'larp-diag.exe') -Force

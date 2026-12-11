@@ -78,29 +78,52 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
 /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
 /// frame-rate line, for a measurement in one run; 0 (unset or anything
 /// else) leaves them as the title made them.
+///
+/// Windows only, as the docs say: off Windows the setting is not read here
+/// at all and every reader reports 0, so raising the threads and the `ab`
+/// line are silent no-ops.
 pub(crate) fn opt_record_priority() -> u8 {
-    *RECORD_PRIORITY.get_or_init(|| {
-        let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
-        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
-        mode
-    })
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
 static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
 
 /// [`opt_record_priority`]'s mode if it has been read (at the first reset of
 /// a title list), else 0, without reading it: a report line asks this and
 /// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
 pub(crate) fn record_priority_if_read() -> u8 {
-    RECORD_PRIORITY.get().copied().unwrap_or(0)
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
 /// shared switch parser (`larp_core::switch::word_in`): the listed words
 /// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
 /// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
-/// See [`opt_record_priority`].
+/// See [`opt_record_priority`]. Compiled where it is used: Windows builds
+/// read it; tests anywhere exercise the parser (off Windows no reader calls
+/// it, so a non-Windows build without tests would leave it dead).
+#[cfg(any(windows, test))]
 fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
     match larp_core::switch::word_in(
         "LARP_OPT_RECORD_PRIORITY",

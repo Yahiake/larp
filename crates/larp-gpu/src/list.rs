@@ -1051,6 +1051,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// thread that went quiet mid-segment carries its raised priority over
 /// the boundary — and an `ab` table should be read with that in mind
 /// (the same caveat #3751 documented for its off windows).
+///
+/// Off Windows this is a silent no-op: the setting is never read there
+/// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
+/// raised, named or logged.
 fn recording_priority() {
     let mode = crate::perf_flags::opt_record_priority();
     if mode == 0 {
@@ -1150,11 +1154,33 @@ mod record_priority_tests {
         assert!(!record_priority_wanted(2, false));
         assert!(record_priority_wanted(2, true));
     }
+
+    /// Off Windows the setting is inert end to end: the read seams report 0
+    /// without reading it, `record_priority_wanted` is false at both `ab`
+    /// phases, and `record_priority_line()` returns before it can flip
+    /// `RECORD_PRIORITY_PHASE`. With the setting unset the inert and the
+    /// live paths would look alike anyway (mode 0 either way); this pins the
+    /// gate so a later change cannot make the mode nonzero off Windows, or
+    /// let the line flip the phase unconditionally.
+    #[cfg(not(windows))]
+    #[test]
+    fn inert_off_windows() {
+        assert_eq!(crate::perf_flags::opt_record_priority(), 0);
+        assert_eq!(crate::perf_flags::record_priority_if_read(), 0);
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        super::record_priority_line();
+        assert!(
+            super::RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+            "the `ab` phase starts raised; an inert line must leave it"
+        );
+    }
 }
 
 /// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
 /// says how the recording threads ran over its frames and switches for the
-/// next ones (each thread follows at its next list reset).
+/// next ones (each thread follows at its next list reset). Off Windows the
+/// mode is always 0, so this never switches and never says anything.
 pub(crate) fn record_priority_line() {
     if crate::perf_flags::record_priority_if_read() != 2 {
         return;

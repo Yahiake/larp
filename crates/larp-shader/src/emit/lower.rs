@@ -14398,7 +14398,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// A 64-bit source (a register pair; inline integers sign-extend, inline
+    /// floats are doubles: [`inline64`]).
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()

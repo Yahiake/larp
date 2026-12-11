@@ -338,8 +338,9 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
+/// stall (at a lock of ours, the title's, or in the system). At the first
+/// report of a stall, `LARP_STALL_S` without a frame, and again at the
+/// second, three times it (the guard above makes the second a no-op): a
 /// title that has stopped for good says nothing else, and no debugger
 /// attaches from outside under Proton. `LARP_STACKS` (diagnostics
 /// builds) prints them at set times instead.

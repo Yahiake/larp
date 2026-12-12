@@ -1297,13 +1297,11 @@ fn typeless(format: u32) -> bool {
 /// part out of RENDER_TARGET before the clear. The check is symmetric, so
 /// when both overlapping entries are picked neither is injected and the
 /// whole conflicting set stands as the title stated it.
-fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
-    let mut cleared: Vec<usize> = Vec::new();
-    let mut dropped = vec![false; textures.len()];
-    let mut then = Vec::with_capacity(zeroed.len());
+fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScratch) {
+    scratch.split(textures.len(), zeroed.len());
     for &i in zeroed {
         let t = textures[i];
-        if cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
+        if scratch.cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
             continue;
         }
         if (0..textures.len())
@@ -1316,7 +1314,7 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Te
         {
             continue;
         }
-        cleared.push(i);
+        scratch.cleared.push(i);
         // The last entry naming this resource and range: its layout is
         // where the chain ends, so it is where the restore lands.
         let last = (i..textures.len())
@@ -1324,7 +1322,7 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Te
             .find(|&j| textures[j].resource == t.resource && textures[j].sub == t.sub)
             .unwrap_or(i);
         let fin = textures[last];
-        then.push(Texture {
+        scratch.then.push(Texture {
             sync: [SYNC_RENDER_TARGET, fin.sync[1]],
             access: [ACCESS_RENDER_TARGET, fin.access[1]],
             layout: [LAYOUT_RENDER_TARGET, fin.layout[1]],
@@ -1334,24 +1332,51 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Te
         });
         for j in i + 1..=last {
             if textures[j].resource == t.resource && textures[j].sub == t.sub {
-                dropped[j] = true;
+                scratch.dropped[j] = true;
             }
         }
     }
-    let mut first = Vec::with_capacity(textures.len());
     for (idx, t) in textures.iter().enumerate() {
-        if dropped[idx] {
+        if scratch.dropped[idx] {
             continue;
         }
         let mut e = *t;
-        if cleared.contains(&idx) {
+        if scratch.cleared.contains(&idx) {
             e.layout[1] = LAYOUT_RENDER_TARGET;
             e.access[1] = ACCESS_RENDER_TARGET;
             e.sync[1] = SYNC_RENDER_TARGET;
         }
-        first.push(e);
+        scratch.first.push(e);
     }
-    (first, then, cleared)
+}
+
+/// [`zeroed_batch`]'s working storage, kept per thread across calls
+/// ([`BatchScratch`]): each call clears what the last left and reuses the
+/// capacity, so no call allocates.
+struct BatchScratch {
+    cleared: Vec<usize>,
+    dropped: Vec<bool>,
+    then: Vec<Texture>,
+    first: Vec<Texture>,
+}
+
+impl BatchScratch {
+    fn new() -> Self {
+        BatchScratch { cleared: Vec::new(), dropped: Vec::new(), then: Vec::new(), first: Vec::new() }
+    }
+
+    /// Clears the buffers and sizes them for this call: `dropped` one flag
+    /// per entry, `then` room for the `zeroed` picks, `cleared` and `first`
+    /// empty. [`zeroed_batch`] fills them through `scratch`.
+    fn split(&mut self, textures: usize, zeroed: usize) {
+        self.cleared.clear();
+        self.dropped.clear();
+        self.dropped.resize(textures, false);
+        self.then.clear();
+        self.then.reserve(zeroed);
+        self.first.clear();
+        self.first.reserve(textures);
+    }
 }
 
 /// Whether two entries' subresource ranges of one resource can name a
@@ -1392,40 +1417,61 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
 /// transition through RENDER_TARGET as though the clear had happened
 /// ([`zero_plan`]).
 fn zero_textures(list: &HostList, read: &Read) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static CLEARED: AtomicU64 = AtomicU64::new(0);
-    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    // One-time notices. Each flag is read before it is taken, so once set the
+    // steady path only reads the flag — no shared cache-line write per call —
+    // and the first event takes it, so each line is said exactly once.
+    static SAID: AtomicBool = AtomicBool::new(false);
+    static SKIPPED: AtomicBool = AtomicBool::new(false);
     // The most one clear of the picked entries takes, from each one's
     // texture: one reservation of this thread's view heap covers every
     // clear of the call ([`reserve_views`], [`clear_range`]).
     let needed = cleared_slots(&read.textures, &read.zeroed);
-    let (first, then, cleared) = match zero_plan(&read.textures, &read.zeroed, needed, reserve_views) {
-        Some(batches) => batches,
-        None => {
-            if SKIPPED.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(
-                    "alias pool: render target clears skipped, the view heap could not be grown (said once)"
-                );
-            }
-            (read.textures.clone(), Vec::new(), Vec::new())
+    // The batches live in this thread's scratch across calls: no call
+    // allocates, the largest a call has needed is kept ([`BatchScratch`]).
+    SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let scratch = scratch.get_or_insert_with(BatchScratch::new);
+        let planned = zero_plan(&read.textures, &read.zeroed, needed, reserve_views, scratch);
+        // Said once, and the flag is only read on the steady path: once it
+        // is set, no write touches the shared cache line per call.
+        if planned.is_none() && !SKIPPED.load(Relaxed) {
+            SKIPPED.store(true, Relaxed);
+            tracing::warn!("alias pool: render target clears skipped, the view heap could not be grown (said once)");
         }
-    };
-    record(&list.list7, &read.kept, &first);
-    for &i in &cleared {
-        let t = &read.textures[i];
-        // SAFETY: the texture is borrowed from `read.copies`, live for the call.
-        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
-        clear_range(&list.list7, texture, t.sub);
-    }
-    if !then.is_empty() {
-        record(&list.list7, &[], &then);
-    }
-    if CLEARED.fetch_add(cleared.len() as u64, Relaxed) == 0 {
-        tracing::info!(
-            "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
-             discard leaves it (said once)"
-        );
-    }
+        // A failed plan leaves the title's own batch standing (nothing
+        // cleared, nothing restored): `read.textures` is recorded as it is,
+        // no clone. A planned one records the scratch's rewritten entries.
+        let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        record(&list.list7, &read.kept, first);
+        for &i in &scratch.cleared {
+            let t = &read.textures[i];
+            // SAFETY: the texture is borrowed from `read.copies`, live for the call.
+            let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+            clear_range(&list.list7, texture, t.sub);
+        }
+        if !scratch.then.is_empty() {
+            record(&list.list7, &[], &scratch.then);
+        }
+        // Said once, and only when a clear was really recorded: a plan
+        // with nothing picked (every candidate rejected) clears nothing.
+        // The flag is only read on the steady path: once set, no write
+        // touches the shared cache line per call.
+        if !scratch.cleared.is_empty() && !SAID.load(Relaxed) {
+            SAID.store(true, Relaxed);
+            tracing::info!(
+                "alias pool: a render target the title takes to a read layout with discard is cleared to zero, as the console's \
+                 discard leaves it (said once)"
+            );
+        }
+    });
+}
+
+// This thread's scratch for [`zeroed_batch`], kept across calls and grown
+// to the largest a call has needed: the batches are cleared and reused, so
+// a call on the recording thread's barrier path allocates nothing.
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Option<BatchScratch>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The batches [`zero_textures`] records: [`zeroed_batch`] of the call's
@@ -1433,17 +1479,25 @@ fn zero_textures(list: &HostList, read: &Read) {
 /// when they cannot — then the title's own batch is recorded with nothing
 /// cleared and nothing restored, never a transition through RENDER_TARGET
 /// as though the clear had happened. Nothing to reserve (`needed` zero):
-/// the injection stands without a reservation.
+/// the injection stands without a reservation. The batches live in
+/// `scratch`, reused across calls.
 fn zero_plan(
     textures: &[Texture],
     zeroed: &[usize],
     needed: usize,
     reserve: impl FnOnce(usize) -> Result<(), ()>,
-) -> Option<(Vec<Texture>, Vec<Texture>, Vec<usize>)> {
+    scratch: &mut BatchScratch,
+) -> Option<()> {
     if needed > 0 && reserve(needed).is_err() {
+        // The caller records the title's own batch; the scratch's buffers
+        // must not carry the last call's clears or restores into it.
+        scratch.cleared.clear();
+        scratch.then.clear();
+        scratch.first.clear();
         return None;
     }
-    Some(zeroed_batch(textures, zeroed))
+    zeroed_batch(textures, zeroed, scratch);
+    Some(())
 }
 
 /// The render target view slots the most one of the clears of `zeroed`
@@ -2500,6 +2554,14 @@ mod tests {
         }
     }
 
+    /// Runs [`zeroed_batch`] on a fresh scratch and hands out copies of its
+    /// three outputs, so the assertions read typed values.
+    fn batch(textures: &[Texture], zeroed: &[usize]) -> (Vec<Texture>, Vec<Texture>, Vec<usize>) {
+        let mut scratch = BatchScratch::new();
+        zeroed_batch(textures, zeroed, &mut scratch);
+        (scratch.first.clone(), scratch.then.clone(), scratch.cleared.clone())
+    }
+
     /// A resource named again after its discard-into-read entry: cleared
     /// once in RENDER_TARGET, the intermediate entries dropped (they would
     /// transition it out of RENDER_TARGET, from a layout it is not in),
@@ -2515,7 +2577,7 @@ mod tests {
             tex(0x1000, 0, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
             tex(0x1000, 1, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        let (first, then, cleared) = batch(&textures, &[0]);
         assert_eq!(cleared, [0], "one clear, at the picked entry");
         assert_eq!(first.len(), 3, "both later same-range entries dropped, the rest kept");
         assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
@@ -2539,7 +2601,7 @@ mod tests {
             tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
             tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        let (first, then, cleared) = batch(&textures, &[0]);
         assert_eq!(cleared, [0]);
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
@@ -2577,7 +2639,7 @@ mod tests {
             tex(0x1000, 0, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
             tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        let (first, then, cleared) = batch(&textures, &[0]);
         assert!(cleared.is_empty(), "the overlap leaves no clear");
         assert!(then.is_empty(), "the overlap leaves no restore");
         assert_eq!(first.len(), 3);
@@ -2603,7 +2665,7 @@ mod tests {
             ranged(0x1000, picked, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
             ranged(0x1000, crossing, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        let (first, then, cleared) = batch(&textures, &[0]);
         assert!(cleared.is_empty(), "the crossing leaves no clear");
         assert!(then.is_empty(), "the crossing leaves no restore");
         assert_eq!(first.len(), 2);
@@ -2614,7 +2676,7 @@ mod tests {
             ranged(0x1000, apart, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
             ranged(0x1000, picked, LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, 0),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        let (first, then, cleared) = batch(&textures, &[0]);
         assert_eq!(cleared, vec![0], "the disjoint range does not leave the batch");
         assert_eq!(first.len(), 2, "the equal later entry dropped, the disjoint one kept");
         assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
@@ -2632,7 +2694,7 @@ mod tests {
             tex(0x1000, 5, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
             ranged(0x1000, [1, 2, 0, 2, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0]);
+        let (first, then, cleared) = batch(&textures, &[0]);
         assert!(cleared.is_empty());
         assert!(then.is_empty());
         assert_eq!(first.len(), 2);
@@ -2651,7 +2713,7 @@ mod tests {
             ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
             tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[0, 1]);
+        let (first, then, cleared) = batch(&textures, &[0, 1]);
         assert!(cleared.is_empty(), "the overlap leaves no clear");
         assert!(then.is_empty(), "the overlap leaves no restore");
         assert_eq!(first.len(), 2);
@@ -2673,7 +2735,7 @@ mod tests {
             ranged(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
             tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
         ];
-        let (first, then, cleared) = zeroed_batch(&textures, &[1]);
+        let (first, then, cleared) = batch(&textures, &[1]);
         assert!(cleared.is_empty(), "the earlier overlap leaves no clear");
         assert!(then.is_empty(), "the earlier overlap leaves no restore");
         assert_eq!(first.len(), 2);
@@ -2697,18 +2759,40 @@ mod tests {
             tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
             tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0),
         ];
-        assert!(zero_plan(&textures, &[0], 16, |_| Err(())).is_none(), "the reserve failure drops the injection");
-        let (first, then, cleared) = zero_plan(&textures, &[0], 16, |_| Ok(())).unwrap();
-        assert_eq!(cleared, vec![0]);
-        assert_eq!(then.len(), 1);
-        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        let mut scratch = BatchScratch::new();
+        assert!(
+            zero_plan(&textures, &[0], 16, |_| Err(()), &mut scratch).is_none(),
+            "the reserve failure drops the injection"
+        );
+        assert!(zero_plan(&textures, &[0], 16, |_| Ok(()), &mut scratch).is_some());
+        assert_eq!(scratch.cleared, vec![0]);
+        assert_eq!(scratch.then.len(), 1);
+        assert_eq!(scratch.first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
         let calls = std::cell::Cell::new(0);
         zero_plan(&textures, &[0], 0, |_| {
             calls.set(calls.get() + 1);
             Ok(())
-        })
+        }, &mut scratch)
         .unwrap();
         assert_eq!(calls.get(), 0, "nothing to reserve: no reservation is made");
+    }
+
+    /// A failed plan after a planned one carries no stale state: the failure
+    /// empties the scratch's clears and restores, so the caller's "nothing
+    /// cleared, nothing restored" does not pick up the last call's
+    /// ([`zero_plan`]). Without that emptying the next call would clear the
+    /// last call's picks a second time and record its restores.
+    #[test]
+    fn a_failed_plan_after_a_planned_one_carries_no_stale_state() {
+        let planned = [tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1)];
+        let failed = [tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE, 0)];
+        let mut scratch = BatchScratch::new();
+        assert!(zero_plan(&planned, &[0], 0, |_| Ok(()), &mut scratch).is_some());
+        assert_eq!(scratch.cleared, vec![0], "the planned call clears its pick");
+        assert!(zero_plan(&failed, &[0], 16, |_| Err(()), &mut scratch).is_none());
+        assert!(scratch.cleared.is_empty(), "the failure leaves no clear behind");
+        assert!(scratch.then.is_empty(), "the failure leaves no restore behind");
+        assert!(scratch.first.is_empty(), "the failure leaves no rewritten entries behind");
     }
 
     /// Every texture dimension the allocator places a render target in has

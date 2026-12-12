@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 37] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -105,6 +105,11 @@ const RUNTIME_ONLY: [&str; 36] = [
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // The arena's keep (`pager`): up to that many MB of the streamed
+    // arena's given-back pages stay committed. It is read by the pager at
+    // run time and reaches no pipeline's description, so an A/B of it -
+    // the decommit default against a size - keeps the manifest.
+    "LARP_ARENA_KEEP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -739,7 +744,7 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
-            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
+            "LARP_ARENA_KEEP", "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -776,6 +781,28 @@ mod tests {
         for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
             assert!(!affects_blobs(OsStr::new(key)), "{key}");
             for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    /// The arena's keep (`pager`) holds the streamed arena's given-back
+    /// pages committed up to a size; it is read by the pager at run time and
+    /// reaches no pipeline's description, so an A/B of it - the decommit
+    /// default against a size, in either spelling of the name - keeps the
+    /// warm manifest.
+    #[test]
+    fn the_arena_keep_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_ARENA_KEEP", "Larp_Arena_Keep"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "256", "1024", ""] {
                 let mut switched = base.clone();
                 switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");

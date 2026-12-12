@@ -2790,4 +2790,3 @@ mod tests {
         assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
     }
 }
-

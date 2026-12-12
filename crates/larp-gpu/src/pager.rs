@@ -1064,17 +1064,24 @@ fn reset_refusal_spin() {
 }
 
 /// Moves this thread's streak for `kind` onto the current generation without
-/// restoring the burst budget. A refusing thread's own rollback bumps the
-/// generations when it wakes the waiters its undo made room for; that bump is
-/// not external progress for the thread that just refused, and letting it
-/// reset the streak would leave a tight refusal loop spinning without ever
-/// parking. A free concurrent with the rebase is absorbed and the streak
-/// survives one more burst — the conservative direction for a throttle.
-fn rebase_refusal_spin(kind: RefusalKind) {
+/// restoring the burst budget, but only across the caller's own advance.
+/// `gen_before` is the generation before this thread's rollback wake: when it
+/// still equals the streak's epoch, the only bump is the wake the thread's own
+/// undo just raised, and letting that bump reset the streak would leave a tight
+/// refusal loop spinning without ever parking. When a free advanced the
+/// generation before the wake (`gen_before` past the streak's epoch), that free
+/// is progress the streak owes a reset for, so the spin is left untouched and
+/// the backoff that follows restores the burst budget. A free concurrent with
+/// the wake is absorbed and the streak survives one more burst — the
+/// conservative direction for a throttle.
+fn rebase_refusal_spin(kind: RefusalKind, gen_before: u64) {
     let epoch = kind.epoch();
     REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
-        spins[kind.spin_index()].epoch = epoch;
+        let spin = &mut spins[kind.spin_index()];
+        if spin.epoch == gen_before {
+            spin.epoch = epoch;
+        }
     });
 }
 
@@ -1218,10 +1225,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // use. Wake exactly as `free_map` does for what actually came
         // back, or those waiters sleep out their backoff despite room
         // now existing.
+        // The generation before this thread's own wake, so the rebase below
+        // can tell the wake's bump from a free that advanced it earlier.
+        let gen_before_wake = refusal_kind.epoch();
         notify_freed(freed_budget, freed_slots);
         // The wake above is this thread's own undo, not external progress:
-        // rebase so the rollback does not restore its own burst budget.
-        rebase_refusal_spin(refusal_kind);
+        // rebase so the rollback does not restore its own burst budget, but
+        // only across the wake's own advance. A free that advanced the
+        // generation before the wake is progress the streak owes a reset for;
+        // leaving the spin untouched lets the backoff below restore it.
+        rebase_refusal_spin(refusal_kind, gen_before_wake);
         backoff_refusal(refusal_kind);
         return false;
     }
@@ -2600,6 +2613,101 @@ mod tests {
         let parked_after_free = Cell::new(false);
         backoff_refusal_with_hook(RefusalKind::GpuSlots(1), REFUSAL_BACKOFF, || parked_after_free.set(true));
         assert!(!parked_after_free.get(), "a free that is not the caller's own undo must restore the burst budget");
+
+        // SAFETY: clean up all live maps.
+        unsafe {
+            free_map(cpu_pinned.as_mut_ptr());
+            free_map(gpu_pinned_b.as_mut_ptr());
+            free_map(gpu_pinned_a.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    /// This thread's refusal streak for `kind` — the typed counter the burst
+    /// budget and the park decision are built from.
+    fn refusal_streak(kind: RefusalKind) -> u32 {
+        REFUSAL_SPIN.with(|cell| cell.borrow()[kind.spin_index()].streak)
+    }
+
+    /// A free that is not the refusing thread's own undo must still reset its
+    /// streak, even when the failed hand-out's rollback wake lands on top of
+    /// it: the rebase at the rollback site may only carry the streak across
+    /// the wake's own advance, not a generation an external free moved
+    /// earlier. Otherwise the free's bump is absorbed into the rebase, the
+    /// streak keeps growing, and the thread parks on the next refusal without
+    /// the budget reset the free owed it (the streak exists to park only
+    /// "without a matching [`free_map`] signal before parking").
+    #[test]
+    fn external_free_between_failed_handouts_resets_the_refusal_streak() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        // 3 pages (192 KiB) budget: 1 CPU page (15/16 slots pinned) + 1 GPU
+        // page (16/16 slots pinned) leaves 64 KiB of headroom and 1 free CPU
+        // slot. As in the tight-loop test above.
+        let _arena = TestArena::open(6, (3 * PAGE) as u64);
+
+        let mut cpu_pinned = single_virtual_map((15 * SLOT) as u64);
+        let mut gpu_pinned_a = single_physical_map((15 * SLOT) as u64);
+        let mut gpu_pinned_b = single_physical_map(SLOT as u64);
+        // SAFETY: valid single-chunk maps for the duration of each call.
+        assert!(unsafe { alloc_map(cpu_pinned.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_a.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_b.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Mixed map: 8 KiB virtual (2 CPU slots) + 4 KiB physical (1 GPU
+        // slot). The CPU chunk takes the headroom page, the GPU chunk fails,
+        // and the rollback returns the page; its wake advances the
+        // GpuSlots(1) generation on every attempt.
+        let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
+        reset_refusal_spin();
+
+        // One uninterrupted burst: the loop's own rollback wakes carry the
+        // streak to the threshold without restoring its budget (the control
+        // the tight-loop test above keeps).
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+            assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        }
+        assert_eq!(
+            refusal_streak(RefusalKind::GpuSlots(1)),
+            REFUSAL_SPIN_THRESHOLD,
+            "an uninterrupted refusal loop must grow its streak to the threshold"
+        );
+
+        // External progress between attempts: a free that is not the loop's
+        // own undo advances the generation the next rollback will wake on.
+        notify_freed(true, FreedSlots::default());
+
+        // The next failed hand-out's rollback wake lands on top of that free.
+        // The rebase may only cross the wake's own advance, so the free's
+        // bump stays visible to the backoff and the streak restarts. If the
+        // rebase copied the latest generation unconditionally it would absorb
+        // both bumps and the streak would survive at 17, parking the next
+        // refusal without the reset the free owed.
+        // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        assert_eq!(
+            refusal_streak(RefusalKind::GpuSlots(1)),
+            1,
+            "a free that is not the caller's own undo must reset the streak even when the rollback wake follows it"
+        );
+
+        // The restored budget is real, not a one-off: the next attempt grows
+        // the burst again, and its own rollback wake carries it.
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        assert_eq!(
+            refusal_streak(RefusalKind::GpuSlots(1)),
+            2,
+            "the restored burst must grow again and its own rollback wakes must carry it"
+        );
+
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "failed mixed hand-outs must roll back");
 
         // SAFETY: clean up all live maps.
         unsafe {

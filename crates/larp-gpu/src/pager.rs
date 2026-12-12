@@ -1751,6 +1751,75 @@ mod tests {
         assert!(state.buddy.free.iter().any(|free| free.contains(&16)));
     }
 
+    /// Restores the process-wide pager state and frees the test's reservation
+    /// on drop, so opening an arena leaves nothing behind, even on panic.
+    struct ArenaGuard {
+        base: usize,
+    }
+
+    impl Drop for ArenaGuard {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            *state() = None;
+            ARENA[0].store(0, Relaxed);
+            ARENA[1].store(0, Relaxed);
+            RESERVED.store(0, Relaxed);
+            // SAFETY: the reservation this test made, freed whole after the
+            // pager no longer names it.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn an_open_arena_rests_a_given_back_block_until_its_lease_drops() {
+        // The production lifetime path end-to-end: an opened arena hands a
+        // block out, a deferred read leases it, the block is given back under
+        // the lease so it rests instead of going back to the free ones, and the
+        // read's `Lease` drop settles it in place.
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 16 * PAGE;
+        // SAFETY: reserving this test's address space alone.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the host refused the test arena's reservation");
+        let _arena = ArenaGuard { base };
+        open(base, LEN);
+        // A 64 KiB hand-out: the arena's first page, at order 0.
+        let address = {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.block(64 << 10, Kind::Cpu).expect("the arena has room")
+        };
+        // The deferred read's lease, taken as the read records it.
+        let hold = lease(address).expect("the address lies in the handed-out block");
+        // The give-back while the read holds the block.
+        {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.unblock(address, 64 << 10, Kind::Cpu, "test").expect("the block is live");
+        }
+        // The block rests under its lease: its page was neither decommitted
+        // nor handed back to the free ones.
+        {
+            let st = state();
+            let st = st.as_ref().expect("the arena is open");
+            assert_eq!(st.resting.get(&0), Some(&(0usize, 1u32)));
+            assert_eq!(st.leased.get(&0), Some(&1));
+            assert!(st.buddy.free.iter().all(|free| !free.contains(&0)));
+        }
+        // The read's lease ends: the block settles in place, and the whole
+        // 16-page arena coalesces back to its one free block at page 0.
+        drop(hold);
+        {
+            let st = state();
+            let st = st.as_ref().expect("the arena is open");
+            assert!(st.leased.is_empty());
+            assert!(st.resting.is_empty());
+            assert_eq!(st.counted, 0);
+            assert!(st.buddy.free[4].contains(&0));
+            assert!(st.buddy.free.iter().enumerate().all(|(k, free)| k == 4 || free.is_empty()));
+        }
+    }
+
     #[test]
     fn refusals_quiet_until_a_hand_out_is_refused() {
         let mut r = Refusals::new();

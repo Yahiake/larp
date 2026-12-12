@@ -8351,14 +8351,21 @@ fn defer_rect_read(
                 Some(id) => !crate::pieces::same_piece(address, id),
                 None => true,
             };
+            if gone {
+                // The piece is gone or reissued: its bytes are never read, so
+                // nothing is copied into a source buffer that would be
+                // discarded (hot-paths.md, no allocation per call).
+                dst.fill(0);
+                crate::pieces::rects_gone();
+                return;
+            }
             let mut src = vec![0u8; n * 3 * stride];
-            if !gone && crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
+            if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
                 crate::primitive::expand_rects(&src, dst, stride, &elements);
             } else {
                 dst.fill(0);
                 crate::pieces::rects_gone();
             }
-            return;
         }
         // SAFETY: the vertices lie in a title buffer (checked when recorded).
         let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };

@@ -8366,6 +8366,8 @@ fn defer_rect_read(
                 dst.fill(0);
                 crate::pieces::rects_gone();
             }
+            // Done here: the in-place read below is the no-system-copy path.
+            return;
         }
         // SAFETY: the vertices lie in a title buffer (checked when recorded).
         let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
@@ -8524,7 +8526,51 @@ mod tests {
             crate::pieces::place_piece(ADDRESS, 2, src.as_ptr() as usize, SRC_LEN);
             list.run_deferred_reads_for_test();
             assert_eq!(dst, vec![0u8; DST_LEN], "the reissued piece's bytes are never consumed");
+            // The reissued piece is released again, so the address is left free
+            // for the next test under the lock.
+            crate::pieces::unmade(ADDRESS);
         }
+    }
+
+    /// A live piece whose system copy cannot be read in place: the copy in
+    /// place fails (the source is unreadable), the vertices are zeros counted
+    /// gone, and the in-place read below the system-copy branch is never
+    /// reached. Falling through to it would read the unreadable source without
+    /// the copy's fault protection, which faults the process.
+    ///
+    /// RED: dropping the `return` that ends the system-copy branch lets the
+    /// in-place read run on the unreadable source; the test process faults.
+    #[test]
+    fn deferred_rect_read_stops_after_a_failed_system_copy() {
+        // The piece state is process-wide: serialized with the identity test.
+        let _lock = crate::pieces::PIECES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // One rectangle: 3 source vertices, 6 destination vertices.
+        const STRIDE: usize = 16;
+        const N: usize = 1;
+        const DST_LEN: usize = N * 6 * STRIDE;
+        // A piece address distinct from the other tests'.
+        const ADDRESS: u64 = 0x5000;
+
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        // The piece is alive; the source address is unreadable, so the copy in
+        // place fails and the read gives up on zeros.
+        let src = vec![0x33u8; N * 3 * STRIDE];
+        let mut dst = vec![0xAAu8; DST_LEN];
+        crate::pieces::place_piece(ADDRESS, 1, src.as_ptr() as usize, src.len());
+        defer_rect_read(
+            &list,
+            ADDRESS,
+            Some(1),
+            true,
+            std::ptr::null::<u8>() as usize,
+            dst.as_mut_ptr() as usize,
+            STRIDE,
+            N,
+            vec![],
+        );
+        list.run_deferred_reads_for_test();
+        assert_eq!(dst, vec![0u8; DST_LEN], "a failed system copy is zeros, never read in place");
+        crate::pieces::unmade(ADDRESS);
     }
 
     #[test]

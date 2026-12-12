@@ -493,9 +493,11 @@ struct State {
     small: BTreeMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
     /// Blocks given back while a storage read still wrote them or a deferred
-    /// host read leases them (first page, order and committed pages): free
-    /// again once it does not ([`State::settle`], [`lease`]).
-    resting: Vec<(u32, usize, u32)>,
+    /// host read leases them, by the block's first page (order and committed
+    /// pages): free again once it does not ([`State::settle`],
+    /// [`State::settle_page`], [`lease`]). Keyed by page so a lease's drop
+    /// settles its own block in one step, not the whole resting list.
+    resting: BTreeMap<u32, (usize, u32)>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -504,25 +506,6 @@ struct State {
     /// instead of going back to the free ones, so its pages are neither
     /// decommitted nor handed out again under the read.
     leased: BTreeMap<u32, u32>,
-}
-
-/// Settles resting blocks in place, keeping the vector's allocation for later waits.
-fn settle_resting(
-    resting: &mut Vec<(u32, usize, u32)>,
-    mut written: impl FnMut(u32, usize) -> bool,
-    mut release: impl FnMut(u32, usize, u32),
-) {
-    let mut i = 0;
-    while i < resting.len() {
-        let (page, order, committed) = resting[i];
-        if written(page, order) {
-            i += 1;
-        } else {
-            // Resting ranges are independent; their order does not affect release.
-            resting.swap_remove(i);
-            release(page, order, committed);
-        }
-    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -550,15 +533,23 @@ impl Drop for Lease {
         let Some(st) = g.as_mut() else {
             return;
         };
-        if let Some(held) = st.leased.get_mut(&self.page) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                st.leased.remove(&self.page);
+        // This is the page's last lease only when its count reaches zero here.
+        // A block that rested under it goes back then, in place of waiting for
+        // the next hand-out to settle it; a block resting for another reason
+        // rests on. Only this page is settled, one step of its tree, not the
+        // whole resting walk every lease drop used to run: a list reset drops
+        // many leases, and each must not rescan all resting blocks.
+        let last = match st.leased.get_mut(&self.page) {
+            Some(held) => {
+                *held = held.saturating_sub(1);
+                *held == 0
             }
+            None => false,
+        };
+        if last {
+            st.leased.remove(&self.page);
+            st.settle_page(self.page);
         }
-        // A block that rested while its last lease dropped goes back now, in
-        // place of waiting for the next hand-out to settle it.
-        st.settle();
     }
 }
 
@@ -585,7 +576,7 @@ impl State {
             blocks: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
-            resting: Vec::new(),
+            resting: BTreeMap::new(),
             counted: 0,
             leased: BTreeMap::new(),
         }
@@ -637,7 +628,7 @@ impl State {
     /// it: then it rests as it is ([`lease`]).
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) || self.leased.contains_key(&page) {
-            self.resting.push((page, order, committed));
+            self.resting.insert(page, (order, committed));
             add(RESTED, 1);
         } else {
             self.let_go(page, committed);
@@ -657,22 +648,40 @@ impl State {
     /// [`Lease`] drops and settles it ([`lease`]).
     fn settle(&mut self) {
         let base = self.base;
-        // `settle_resting` holds `self.resting` across the walk, so the
-        // released blocks are collected first and given back after it.
-        // `leased` is a disjoint field, read beside the walk.
+        // `leased` is a disjoint field, read beside the walk. Blocks that can
+        // go back are collected first, then released after it, so `resting` is
+        // not borrowed across the releases.
         let leased = &self.leased;
         let mut released: Vec<(u32, usize, u32)> = Vec::new();
-        settle_resting(
-            &mut self.resting,
-            |page, order| Self::written_at(base, page, order) || leased.contains_key(&page),
-            |page, order, committed| released.push((page, order, committed)),
-        );
-        if !released.is_empty() {
-            for (page, order, committed) in released {
-                self.let_go(page, committed);
-                self.buddy.give(page, order);
+        for (&page, &(order, committed)) in &self.resting {
+            if !(Self::written_at(base, page, order) || leased.contains_key(&page)) {
+                released.push((page, order, committed));
             }
         }
+        for (page, order, committed) in released {
+            self.resting.remove(&page);
+            self.let_go(page, committed);
+            self.buddy.give(page, order);
+        }
+    }
+
+    /// Settles the resting block at `page` in place, now that its last lease
+    /// has dropped: it goes back to the free ones unless a storage read still
+    /// writes it or another read still leases it. Only this page can settle
+    /// here; other resting blocks rest for a storage read or a lease of their
+    /// own, which this drop does not end. The lookup is one step of the
+    /// resting tree, not the whole walk [`settle`] runs, so a list reset that
+    /// drops many leases does not rescan every resting block per lease.
+    fn settle_page(&mut self, page: u32) {
+        let Some(&(order, committed)) = self.resting.get(&page) else {
+            return;
+        };
+        if self.written(page, order) || self.leased.contains_key(&page) {
+            return;
+        }
+        self.resting.remove(&page);
+        self.let_go(page, committed);
+        self.buddy.give(page, order);
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -1586,36 +1595,40 @@ mod tests {
     }
 
     #[test]
-    fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {
-        let mut resting = Vec::with_capacity(8);
-        resting.extend([(1u32, 0usize, 1u32), (2, 0, 1), (3, 0, 1), (4, 0, 1)]);
-        let capacity = resting.capacity();
-        let mut released = [0u32; 2];
-        let mut released_count = 0;
+    fn settling_releases_resting_blocks_no_read_leaves_behind() {
+        // A full settle releases every resting block that no storage read
+        // writes and no deferred read leases. With no in-flight read in a
+        // test, a block still leased rests on and the rest go back to the
+        // free ones.
+        let mut state = State::new(0, 256);
+        state.resting.insert(16u32, (4usize, 16u32));
+        state.resting.insert(48u32, (2usize, 4u32));
+        state.leased.insert(16, 1);
+        state.settle();
+        // The leased block rests on; the other is released.
+        let resting: Vec<u32> = state.resting.keys().copied().collect();
+        assert_eq!(resting, vec![16]);
+        // The released block is among the free ones, at some order.
+        assert!(state.buddy.free.iter().any(|free| free.contains(&48)));
+        // The leased one was not handed back.
+        assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
+    }
 
-        settle_resting(
-            &mut resting,
-            |page, _| page % 2 == 0,
-            |page, _, _| {
-                released[released_count] = page;
-                released_count += 1;
-            },
-        );
-
-        released.sort_unstable();
-        assert_eq!(released, [1, 3]);
-        assert_eq!(resting.len(), 2);
-        assert!(resting.iter().all(|(page, _, _)| page % 2 == 0));
-        assert_eq!(resting.capacity(), capacity);
-
-        for _ in 0..32 {
-            settle_resting(
-                &mut resting,
-                |_, _| true,
-                |_, _, _| panic!("in-flight entries must remain"),
-            );
-            assert_eq!(resting.capacity(), capacity);
-        }
+    #[test]
+    fn settling_one_page_leaves_the_others_resting() {
+        // A lease's drop settles only its own page: that block goes back to
+        // the free ones, the others rest on (a storage read or another lease
+        // may still hold them). A page with no resting block is a no-op.
+        let mut state = State::new(0, 256);
+        state.resting.insert(16u32, (4usize, 16u32));
+        state.resting.insert(48u32, (2usize, 4u32));
+        state.settle_page(16);
+        // Only page 16's block was released; page 48 rests on.
+        let resting: Vec<u32> = state.resting.keys().copied().collect();
+        assert_eq!(resting, vec![48]);
+        assert!(state.buddy.free.iter().any(|free| free.contains(&16)));
+        state.settle_page(200);
+        assert_eq!(state.resting.len(), 1);
     }
 
     #[test]
@@ -1650,7 +1663,8 @@ mod tests {
         state.leased.insert(16, 1);
         state.give(16, 4, 16);
         // The block rests as it is.
-        assert_eq!(state.resting, vec![(16u32, 4usize, 16u32)]);
+        assert_eq!(state.resting.get(&16), Some(&(4usize, 16u32)));
+        assert_eq!(state.resting.len(), 1);
         // It was not handed back to the free ones at any order.
         assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
     }
@@ -1661,11 +1675,12 @@ mod tests {
         // released by settling: the read has not dropped its lease, so its
         // pages are neither handed out again nor decommitted under the read.
         let mut state = State::new(0, 256);
-        state.resting.push((16u32, 4usize, 16u32));
+        state.resting.insert(16u32, (4usize, 16u32));
         state.leased.insert(16, 1);
         state.settle();
         // The block stays resting: it was not released.
-        assert_eq!(state.resting, vec![(16u32, 4usize, 16u32)]);
+        assert_eq!(state.resting.get(&16), Some(&(4usize, 16u32)));
+        assert_eq!(state.resting.len(), 1);
         // It was not handed back to the free ones.
         assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
     }

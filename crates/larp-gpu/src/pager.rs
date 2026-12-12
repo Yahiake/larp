@@ -499,10 +499,6 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
-    /// `LARP_ARENA_KEEP`: the pages given back but left committed, a bit
-    /// each, and how many.
-    kept_bits: Vec<u64>,
-    kept: u32,
     /// Blocks a deferred host read still needs, by first page and how many
     /// reads lease it ([`lease`]): a block given back while leased rests
     /// instead of going back to the free ones, so its pages are neither
@@ -530,79 +526,6 @@ fn settle_resting(
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-
-/// `LARP_ARENA_KEEP=<MB>`: up to that many MB of the arena's pages given back
-/// stay committed, in place of a decommit (`VirtualFree`) at each block or
-/// small page given back and a fresh zero-filled commit at the next hand-out
-/// there. A hand-out still commits its pages, which only sets the kept ones
-/// read-write, so the title finds them as before but for their bytes: the
-/// last owner's, as on the console. Unset or `0` decommits as before.
-fn keep_mb(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-        .min(1 << 20)
-}
-
-fn keep_pages() -> u32 {
-    static PAGES: OnceLock<u32> = OnceLock::new();
-    *PAGES.get_or_init(|| {
-        let mb = keep_mb(std::env::var("LARP_ARENA_KEEP").ok().as_deref());
-        if mb > 0 {
-            tracing::info!(
-                mb,
-                "streamed memory: up to {mb} MB of the arena given back stays committed, without a decommit and a fresh \
-                 commit (LARP_ARENA_KEEP)"
-            );
-        }
-        ((mb << 20) / PAGE as u64) as u32
-    })
-}
-
-/// Whether `pages` more pages fit the keep budget of `keep` kept pages:
-/// unset or `0` keeps nothing, and a range is taken whole or not at all.
-fn keep_fits(kept: u32, pages: u32, keep: u32) -> bool {
-    keep > 0 && kept.saturating_add(pages) <= keep
-}
-
-/// Sets the kept bit of each page from `page`, and says how many were not
-/// kept already. The vector covers every page of the arena, so no page is
-/// skipped.
-fn mark_kept(bits: &mut [u64], page: u32, pages: u32) -> u32 {
-    let mut marked = 0;
-    for p in page..page.saturating_add(pages) {
-        let (w, b) = ((p / 64) as usize, p % 64);
-        if let Some(word) = bits.get_mut(w)
-            && *word & 1 << b == 0
-        {
-            *word |= 1 << b;
-            marked += 1;
-        }
-    }
-    marked
-}
-
-/// Clears the kept bit of each page from `page`, and says how many were
-/// kept.
-fn unmark_kept(bits: &mut [u64], page: u32, pages: u32) -> u32 {
-    let mut cleared = 0;
-    for p in page..page.saturating_add(pages) {
-        let (w, b) = ((p / 64) as usize, p % 64);
-        if let Some(word) = bits.get_mut(w)
-            && *word & 1 << b != 0
-        {
-            *word &= !(1 << b);
-            cleared += 1;
-        }
-    }
-    cleared
-}
-
-/// Bytes a successful commit of `len` bytes adds to the committed gauge,
-/// when `taken` of its pages were already counted as kept committed.
-fn committed_delta(len: usize, taken: u32) -> u64 {
-    len as u64 - u64::from(taken) * PAGE as u64
-}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -664,8 +587,6 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
-            kept_bits: vec![0; (pages as usize).div_ceil(64)],
-            kept: 0,
             leased: BTreeMap::new(),
         }
     }
@@ -719,51 +640,26 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.let_go(page, committed, keep_pages());
+            self.let_go(page, committed);
             self.buddy.give(page, order);
         }
     }
 
     /// The `pages` committed pages from `page`, of a block or small page
-    /// going back to the free ones: left committed while the `keep` budget
-    /// ([`keep_pages`], `LARP_ARENA_KEEP`) has room, else decommitted
+    /// going back to the free ones, go back to the system
     /// ([`State::decommit`]).
-    fn let_go(&mut self, page: u32, pages: u32, keep: u32) {
-        if keep_fits(self.kept, pages, keep) {
-            self.kept += mark_kept(&mut self.kept_bits, page, pages);
-            add(KEPT_GIVEN, pages as u64);
-            return;
-        }
+    fn let_go(&mut self, page: u32, pages: u32) {
         self.decommit(page, pages);
     }
 
-    /// Pages from `page` handed out again: those kept committed are no more
-    /// counted as kept (their bytes stay as they were), and are said.
-    fn unkeep(&mut self, page: u32, pages: u32) -> u32 {
-        if self.kept == 0 {
-            return 0;
-        }
-        let cleared = unmark_kept(&mut self.kept_bits, page, pages);
-        self.kept -= cleared;
-        if cleared > 0 {
-            add(KEPT_TAKEN, cleared as u64);
-        }
-        cleared
-    }
-
-    /// The resting blocks whose reads are done go back to the free ones,
-    /// through the same keep-or-decommit decision [`State::give`] takes, so a
-    /// block released once its read finished is kept committed while the
-    /// [`keep_pages`] budget has room, like any other given-back block. A
+    /// The resting blocks whose reads are done go back to the free ones. A
     /// block a deferred host read still leases rests on, until the read's
     /// [`Lease`] drops and settles it ([`lease`]).
     fn settle(&mut self) {
         let base = self.base;
         // `settle_resting` holds `self.resting` across the walk, so the
-        // keep-or-decommit decision runs on what it released, after it, and
-        // reads the setting only when a block does settle: a walk that
-        // releases nothing never asks. `leased` is a disjoint field, read
-        // beside the walk.
+        // released blocks are collected first and given back after it.
+        // `leased` is a disjoint field, read beside the walk.
         let leased = &self.leased;
         let mut released: Vec<(u32, usize, u32)> = Vec::new();
         settle_resting(
@@ -772,9 +668,8 @@ impl State {
             |page, order, committed| released.push((page, order, committed)),
         );
         if !released.is_empty() {
-            let keep = keep_pages();
             for (page, order, committed) in released {
-                self.let_go(page, committed, keep);
+                self.let_go(page, committed);
                 self.buddy.give(page, order);
             }
         }
@@ -800,9 +695,7 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        // Pages kept committed (`keep_pages`) were counted already.
-        let taken = self.unkeep(page, pages);
-        COMMITTED.fetch_add(committed_delta(len, taken), Relaxed);
+        COMMITTED.fetch_add(len as u64, Relaxed);
         true
     }
 
@@ -1251,11 +1144,7 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-/// Pages given back but left committed (`LARP_ARENA_KEEP`), and kept pages
-/// handed out again.
-const KEPT_GIVEN: usize = 29;
-const KEPT_TAKEN: usize = 30;
-const COUNTS: usize = 31;
+const COUNTS: usize = 29;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1608,10 +1497,9 @@ pub(crate) fn line(frames: f64) {
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting, kept) = state()
+    let (counted, resting) = state()
         .as_ref()
-        .map_or((0, 0, 0), |s| (s.counted, s.resting.len(), s.kept));
-    let kept_mb = f64::from(kept) * PAGE as f64 / (1 << 20) as f64;
+        .map_or((0, 0), |s| (s.counted, s.resting.len()));
     let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
@@ -1622,8 +1510,7 @@ pub(crate) fn line(frames: f64) {
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them; {:.2} pages a frame given back kept committed, {:.2} kept pages handed out again, \
-         {:.1} MB kept of {} MB asked); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1651,10 +1538,6 @@ pub(crate) fn line(frames: f64) {
         c[COMMITS],
         c[DECOMMITS],
         c[SYSTEM_NS] / 1e6,
-        c[KEPT_GIVEN],
-        c[KEPT_TAKEN],
-        kept_mb,
-        keep_mb(std::env::var("LARP_ARENA_KEEP").ok().as_deref()),
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
         textures,
@@ -1669,65 +1552,6 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn arena_keep_reads_a_megabyte_count() {
-        assert_eq!(keep_mb(None), 0);
-        assert_eq!(keep_mb(Some("")), 0);
-        assert_eq!(keep_mb(Some("256")), 256);
-        assert_eq!(keep_mb(Some(" 256 ")), 256);
-        assert_eq!(keep_mb(Some("-1")), 0);
-        assert_eq!(keep_mb(Some("abc")), 0);
-        assert_eq!(keep_mb(Some("99999999")), 1 << 20, "clamped to 1 TiB");
-    }
-
-    #[test]
-    fn the_keep_budget_takes_whole_ranges_and_stops_at_its_limit() {
-        assert!(!keep_fits(0, 1, 0), "unset or zero keeps nothing");
-        assert!(keep_fits(0, 1, 1));
-        assert!(!keep_fits(1, 1, 1), "one kept page leaves no room for one more");
-        assert!(
-            keep_fits(u32::MAX, 1, u32::MAX),
-            "a saturated add still fits at the limit"
-        );
-    }
-
-    #[test]
-    fn the_kept_bits_mark_and_unmark_only_the_pages_given() {
-        let mut bits = [0u64; 3];
-        // pages 60..68 span the first and the second word: bits 60-63 in
-        // the first, bits 0-3 in the second
-        assert_eq!(mark_kept(&mut bits, 60, 8), 8);
-        assert_eq!(bits[0], 0xFu64 << 60);
-        assert_eq!(bits[1], 0b1111);
-        // pages kept already are not marked again
-        assert_eq!(mark_kept(&mut bits, 60, 8), 0);
-        assert_eq!(unmark_kept(&mut bits, 60, 8), 8);
-        assert_eq!(bits[0], 0);
-        assert_eq!(bits[1], 0);
-        // pages never kept are not cleared
-        assert_eq!(unmark_kept(&mut bits, 0, 4), 0);
-    }
-
-    #[test]
-    fn kept_pages_are_counted_and_handed_out_once_their_bytes_are_not() {
-        let mut state = State::new(0, 256);
-        // 16 pages given back within the budget stay kept; the keep path
-        // touches no host memory.
-        state.let_go(0, 16, 64);
-        assert_eq!(state.kept, 16);
-        assert!(
-            !keep_fits(state.kept, 64, 64),
-            "the budget is full for a 64-page range"
-        );
-        // handing the 16 pages out again clears their bits
-        assert_eq!(state.unkeep(0, 16), 16);
-        assert_eq!(state.kept, 0);
-        // a commit's bytes run into the gauge less the pages kept already
-        assert_eq!(committed_delta(16 * PAGE, 16), 0);
-        assert_eq!(committed_delta(16 * PAGE, 4), 12 * PAGE as u64);
-        assert_eq!(committed_delta(16 * PAGE, 0), 16 * PAGE as u64);
-    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
@@ -1795,29 +1619,6 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_resting_block_is_kept_within_the_keep_budget() {
-        // A block given back while a storage read still wrote it rests until
-        // the read is done; settling it then takes the same keep-or-decommit
-        // decision as a block given back with no read in flight, so its pages
-        // stay committed while LARP_ARENA_KEEP has room. This is the only test
-        // that reads LARP_ARENA_KEEP, and keep_pages() caches the setting on
-        // first use, which no other test triggers.
-        //
-        // SAFETY: on Windows the standard library sets the variable under its
-        // own lock with SetEnvironmentVariableW, which is safe to call while
-        // other threads run; nothing holds a pointer into the environment.
-        unsafe { std::env::set_var("LARP_ARENA_KEEP", "8") };
-        let mut state = State::new(0, 256);
-        // A 16-page block resting as `give` leaves it, its read now done.
-        state.resting.push((0u32, 4usize, 16u32));
-        state.settle();
-        // Settled, the block is no longer resting and its pages are kept
-        // committed within the budget, not decommitted.
-        assert!(state.resting.is_empty());
-        assert_eq!(state.kept, 16);
-    }
-
-    #[test]
     fn a_lease_resolves_the_page_a_give_back_names() {
         // A lease keys the block's first page, what `give` is called with, so
         // an address anywhere in the block resolves to that first page and the
@@ -1844,9 +1645,7 @@ mod tests {
     fn a_give_back_of_a_leased_block_rests_it() {
         // While a deferred host read leases the block, a give-back rests it
         // instead of handing its pages out again: the block is not among the
-        // free ones, so neither decommitted nor reissued under the read. The
-        // lease is unconditional, not gated on the keep budget: this runs with
-        // the setting unset, and the rest decision never asks it.
+        // free ones, so neither decommitted nor reissued under the read.
         let mut state = State::new(0, 256);
         state.leased.insert(16, 1);
         state.give(16, 4, 16);
@@ -1861,9 +1660,6 @@ mod tests {
         // A block resting with a deferred host read still leasing it is not
         // released by settling: the read has not dropped its lease, so its
         // pages are neither handed out again nor decommitted under the read.
-        // The lease is unconditional (this runs with the setting unset); a
-        // settling walk that releases nothing never asks the keep budget, so
-        // the keep test above stays its only reader.
         let mut state = State::new(0, 256);
         state.resting.push((16u32, 4usize, 16u32));
         state.leased.insert(16, 1);

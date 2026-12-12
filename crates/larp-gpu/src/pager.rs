@@ -1063,6 +1063,21 @@ fn reset_refusal_spin() {
     }
 }
 
+/// Moves this thread's streak for `kind` onto the current generation without
+/// restoring the burst budget. A refusing thread's own rollback bumps the
+/// generations when it wakes the waiters its undo made room for; that bump is
+/// not external progress for the thread that just refused, and letting it
+/// reset the streak would leave a tight refusal loop spinning without ever
+/// parking. A free concurrent with the rebase is absorbed and the streak
+/// survives one more burst — the conservative direction for a throttle.
+fn rebase_refusal_spin(kind: RefusalKind) {
+    let epoch = kind.epoch();
+    REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        spins[kind.spin_index()].epoch = epoch;
+    });
+}
+
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
 impl<'a> WaiterGuard<'a> {
@@ -1204,6 +1219,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // back, or those waiters sleep out their backoff despite room
         // now existing.
         notify_freed(freed_budget, freed_slots);
+        // The wake above is this thread's own undo, not external progress:
+        // rebase so the rollback does not restore its own burst budget.
+        rebase_refusal_spin(refusal_kind);
         backoff_refusal(refusal_kind);
         return false;
     }
@@ -2403,7 +2421,9 @@ mod tests {
         // estimate rounds to 64 KiB, passing the precheck. The 8 KiB virtual chunk cannot
         // fit in the 1 free CPU slot and takes a temporary CPU page (consuming the 64 KiB
         // headroom); the 4 KiB physical chunk then hits the budget cap (no free GPU slots)
-        // and rolls back the temporary CPU page.
+        // and rolls back the temporary CPU page. The loop runs exactly one burst: each
+        // failed hand-out rolls back and rebases this thread's streak, so it sits at the
+        // threshold when the churn below starts.
         let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
         reset_refusal_spin();
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
@@ -2420,17 +2440,6 @@ mod tests {
         let cpu1_waiter = spawn_parked_waiter(RefusalKind::CpuSlots(1), Duration::from_secs(10));
         let gpu1_waiters = RefusalKind::GpuSlots(1).waiters().load(Ordering::SeqCst);
         let gpu1_waiter = spawn_parked_waiter(RefusalKind::GpuSlots(1), Duration::from_millis(250));
-
-        // Rebuild this thread's GpuSlots(1) streak against the current GPU
-        // epoch. The mixed refusals above each rolled back a temporary page,
-        // returning charged bytes: that advances GPU_SLOT_FREE (budget freed
-        // wakes every class) and legitimately restarted the streak at the
-        // last rollback. Direct refusals against the now-static epoch build
-        // it again (a throttled call parks 1 ms; no duration is asserted),
-        // so the churn below is what the streak assertion after it judges.
-        for _ in 0..REFUSAL_SPIN_THRESHOLD + 1 {
-            let _ = backoff_refusal_with(RefusalKind::GpuSlots(1), Duration::from_millis(1));
-        }
 
         // Churning the single remaining slot on the pinned CPU page must wake 1-slot CPU
         // waiters without waking or resetting the mixed map's `GpuSlots(1)` refusal streak.
@@ -2528,6 +2537,73 @@ mod tests {
         // SAFETY: clean up all live maps.
         unsafe {
             free_map(mixed.as_mut_ptr());
+            free_map(gpu_pinned_b.as_mut_ptr());
+            free_map(gpu_pinned_a.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    /// A tight streaming loop can refuse the same mixed map forever: every
+    /// attempt hands out the headroom page, fails the GPU chunk, and rolls
+    /// the page back. The rollback's wake is the loop's own undo, so it must
+    /// not restore the loop's burst budget, or the loop never parks and burns
+    /// a core; a free that is external progress must still restore it.
+    #[test]
+    fn tight_mixed_handout_loop_parks_despite_its_own_rollback_wakes() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        // 3 pages (192 KiB) budget: 1 CPU page (15/16 slots pinned) + 1 GPU
+        // page (16/16 slots pinned) leaves 64 KiB of headroom and 1 free CPU
+        // slot. As in the mixed-map tests above.
+        let _arena = TestArena::open(6, (3 * PAGE) as u64);
+
+        let mut cpu_pinned = single_virtual_map((15 * SLOT) as u64);
+        let mut gpu_pinned_a = single_physical_map((15 * SLOT) as u64);
+        let mut gpu_pinned_b = single_physical_map(SLOT as u64);
+        // SAFETY: valid single-chunk maps for the duration of each call.
+        assert!(unsafe { alloc_map(cpu_pinned.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_a.as_mut_ptr()) });
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(gpu_pinned_b.as_mut_ptr()) });
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Mixed map: 8 KiB virtual (2 CPU slots) + 4 KiB physical (1 GPU
+        // slot). The CPU chunk takes the headroom page, the GPU chunk fails,
+        // and the rollback returns the page — its wake advances every
+        // generation this loop refuses against.
+        let mut mixed = mixed_small_map((2 * SLOT) as u64, SLOT as u64);
+        reset_refusal_spin();
+        // Twice the burst plus a margin. Past the threshold every attempt
+        // parks for [`REFUSAL_BACKOFF`]; nothing frees here, so each park
+        // ends by its own timeout and the count stays deterministic.
+        for _ in 0..(2 * REFUSAL_SPIN_THRESHOLD + 16) {
+            // SAFETY: valid 1-virtual + 1-physical chunk resource map.
+            assert!(!unsafe { alloc_map(mixed.as_mut_ptr()) });
+        }
+        assert_eq!(TEST_USED.load(Relaxed), (2 * PAGE) as u64, "failed mixed hand-outs must roll back");
+
+        // The loop's own rollbacks never restored its burst budget, so the
+        // next refusal is past the threshold and enters the wait. Without the
+        // rebase in the rollback path, every attempt resets the streak to one
+        // and this never parks.
+        let parked = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::GpuSlots(1), REFUSAL_BACKOFF, || parked.set(true));
+        assert!(parked.get(), "a tight refusal loop must park past the threshold despite its own rollback wakes");
+
+        // External progress still restores the burst budget: a free that is
+        // not the loop's own undo advances the generation without a rebase,
+        // and the next refusal starts a fresh burst instead of parking.
+        notify_freed(true, FreedSlots::default());
+        let parked_after_free = Cell::new(false);
+        backoff_refusal_with_hook(RefusalKind::GpuSlots(1), REFUSAL_BACKOFF, || parked_after_free.set(true));
+        assert!(!parked_after_free.get(), "a free that is not the caller's own undo must restore the burst budget");
+
+        // SAFETY: clean up all live maps.
+        unsafe {
+            free_map(cpu_pinned.as_mut_ptr());
             free_map(gpu_pinned_b.as_mut_ptr());
             free_map(gpu_pinned_a.as_mut_ptr());
         }

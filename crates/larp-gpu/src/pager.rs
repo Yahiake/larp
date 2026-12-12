@@ -492,9 +492,9 @@ struct State {
     /// run (1 to 16) the pages that have it.
     small: BTreeMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
-    /// Blocks given back while a storage read still wrote them (first
-    /// page, order and committed pages): free again once it does not
-    /// ([`State::settle`]).
+    /// Blocks given back while a storage read still wrote them or a deferred
+    /// host read leases them (first page, order and committed pages): free
+    /// again once it does not ([`State::settle`], [`lease`]).
     resting: Vec<(u32, usize, u32)>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
@@ -503,6 +503,11 @@ struct State {
     /// each, and how many.
     kept_bits: Vec<u64>,
     kept: u32,
+    /// Blocks a deferred host read still needs, by first page and how many
+    /// reads lease it ([`lease`]): a block given back while leased rests
+    /// instead of going back to the free ones, so its pages are neither
+    /// decommitted nor handed out again under the read.
+    leased: BTreeMap<u32, u32>,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -603,6 +608,51 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A deferred host read's hold on the arena page its system copy lies on:
+/// taken when the read is recorded ([`lease`]) and held until the list's reset,
+/// after the read ran. While it is out, a give-back of the block rests it
+/// instead of handing its pages out again ([`State::give`], [`State::settle`]),
+/// so the read never meets another owner's bytes. Dropping it gives the block
+/// back, settling it in place.
+pub(crate) struct Lease {
+    page: u32,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // The pager lock only, and no pager operation resets a list, so this
+        // never re-enters; the pieces lock is never taken beside it
+        // (concurrency.md).
+        let mut g = state();
+        let Some(st) = g.as_mut() else {
+            return;
+        };
+        if let Some(held) = st.leased.get_mut(&self.page) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                st.leased.remove(&self.page);
+            }
+        }
+        // A block that rested while its last lease dropped goes back now, in
+        // place of waiting for the next hand-out to settle it.
+        st.settle();
+    }
+}
+
+/// Leases the block or small page holding the system copy at `address`, so a
+/// deferred host read recorded now keeps its pages from being decommitted or
+/// handed out again before the read runs ([`Lease`]). None if `address` lies in
+/// no block or small page, where no give-back can move them.
+pub(crate) fn lease(address: usize) -> Option<Lease> {
+    let mut g = state();
+    let Some(st) = g.as_mut() else {
+        return None;
+    };
+    let page = st.leased_page(address)?;
+    *st.leased.entry(page).or_insert(0) += 1;
+    Some(Lease { page })
+}
+
 impl State {
     fn new(base: usize, pages: u32) -> State {
         State {
@@ -616,6 +666,7 @@ impl State {
             counted: 0,
             kept_bits: vec![0; (pages as usize).div_ceil(64)],
             kept: 0,
+            leased: BTreeMap::new(),
         }
     }
 
@@ -628,6 +679,19 @@ impl State {
         let off = address.checked_sub(self.base)?;
         let page = (off / PAGE) as u32;
         (page < self.pages).then_some(page)
+    }
+
+    /// The page a give-back names for the block or small page holding
+    /// `address`: the small page itself, else the block's first page (what
+    /// [`State::give`] is called with), so a lease keyed on it covers the
+    /// whole block. None if `address` lies in neither.
+    fn leased_page(&self, address: usize) -> Option<u32> {
+        let page = self.page_of(address)?;
+        if self.small.contains_key(&page) {
+            return Some(page);
+        }
+        let (first, b) = self.blocks.range(..=page).next_back()?;
+        (u64::from(page) < u64::from(*first) + (1u64 << b.order)).then_some(*first)
     }
 
     /// Whether a storage read still writes the block of 2^`order` pages at
@@ -648,9 +712,10 @@ impl State {
 
     /// A block nothing holds any more, its first `committed` pages
     /// committed, goes back to the free ones and its pages to the system,
-    /// unless a storage read still writes it: then it rests as it is.
+    /// unless a storage read still writes it or a deferred host read leases
+    /// it: then it rests as it is ([`lease`]).
     fn give(&mut self, page: u32, order: usize, committed: u32) {
-        if self.written(page, order) {
+        if self.written(page, order) || self.leased.contains_key(&page) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
@@ -686,18 +751,33 @@ impl State {
         cleared
     }
 
-    /// The resting blocks whose reads are done go back to the free ones.
+    /// The resting blocks whose reads are done go back to the free ones,
+    /// through the same keep-or-decommit decision [`State::give`] takes, so a
+    /// block released once its read finished is kept committed while the
+    /// [`keep_pages`] budget has room, like any other given-back block. A
+    /// block a deferred host read still leases rests on, until the read's
+    /// [`Lease`] drops and settles it ([`lease`]).
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        // `settle_resting` holds `self.resting` across the walk, so the
+        // keep-or-decommit decision runs on what it released, after it, and
+        // reads the setting only when a block does settle: a walk that
+        // releases nothing never asks. `leased` is a disjoint field, read
+        // beside the walk.
+        let leased = &self.leased;
+        let mut released: Vec<(u32, usize, u32)> = Vec::new();
         settle_resting(
-            resting,
-            |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
-            },
+            &mut self.resting,
+            |page, order| Self::written_at(base, page, order) || leased.contains_key(&page),
+            |page, order, committed| released.push((page, order, committed)),
         );
+        if !released.is_empty() {
+            let keep = keep_pages();
+            for (page, order, committed) in released {
+                self.let_go(page, committed, keep);
+                self.buddy.give(page, order);
+            }
+        }
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
@@ -1712,6 +1792,86 @@ mod tests {
             );
             assert_eq!(resting.capacity(), capacity);
         }
+    }
+
+    #[test]
+    fn a_settled_resting_block_is_kept_within_the_keep_budget() {
+        // A block given back while a storage read still wrote it rests until
+        // the read is done; settling it then takes the same keep-or-decommit
+        // decision as a block given back with no read in flight, so its pages
+        // stay committed while LARP_ARENA_KEEP has room. This is the only test
+        // that reads LARP_ARENA_KEEP, and keep_pages() caches the setting on
+        // first use, which no other test triggers.
+        //
+        // SAFETY: on Windows the standard library sets the variable under its
+        // own lock with SetEnvironmentVariableW, which is safe to call while
+        // other threads run; nothing holds a pointer into the environment.
+        unsafe { std::env::set_var("LARP_ARENA_KEEP", "8") };
+        let mut state = State::new(0, 256);
+        // A 16-page block resting as `give` leaves it, its read now done.
+        state.resting.push((0u32, 4usize, 16u32));
+        state.settle();
+        // Settled, the block is no longer resting and its pages are kept
+        // committed within the budget, not decommitted.
+        assert!(state.resting.is_empty());
+        assert_eq!(state.kept, 16);
+    }
+
+    #[test]
+    fn a_lease_resolves_the_page_a_give_back_names() {
+        // A lease keys the block's first page, what `give` is called with, so
+        // an address anywhere in the block resolves to that first page and the
+        // lease covers the whole block; a small page resolves to itself; an
+        // address in no block or small page resolves to None, where no
+        // give-back can move it and no lease is taken.
+        let mut state = State::new(0, 256);
+        // A 16-page block (order 4) at page 16.
+        state.blocks.insert(16, Block { order: 4, kind: Kind::Cpu, committed: 16 });
+        // An address in the middle of the block resolves to its first page.
+        assert_eq!(state.leased_page(state.address(20)), Some(16));
+        // The block's first page resolves to itself.
+        assert_eq!(state.leased_page(state.address(16)), Some(16));
+        // The page just past the block (16 + 16) is in no block: None.
+        assert_eq!(state.leased_page(state.address(32)), None);
+        // A small page resolves to itself.
+        state.small.insert(48, Small { gpu: false, used: 0 });
+        assert_eq!(state.leased_page(state.address(48)), Some(48));
+        // An address outside the arena resolves to None.
+        assert_eq!(state.leased_page(state.address(256)), None);
+    }
+
+    #[test]
+    fn a_give_back_of_a_leased_block_rests_it() {
+        // While a deferred host read leases the block, a give-back rests it
+        // instead of handing its pages out again: the block is not among the
+        // free ones, so neither decommitted nor reissued under the read. The
+        // lease is unconditional, not gated on the keep budget: this runs with
+        // the setting unset, and the rest decision never asks it.
+        let mut state = State::new(0, 256);
+        state.leased.insert(16, 1);
+        state.give(16, 4, 16);
+        // The block rests as it is.
+        assert_eq!(state.resting, vec![(16u32, 4usize, 16u32)]);
+        // It was not handed back to the free ones at any order.
+        assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
+    }
+
+    #[test]
+    fn settling_a_resting_block_still_leased_keeps_it_resting() {
+        // A block resting with a deferred host read still leasing it is not
+        // released by settling: the read has not dropped its lease, so its
+        // pages are neither handed out again nor decommitted under the read.
+        // The lease is unconditional (this runs with the setting unset); a
+        // settling walk that releases nothing never asks the keep budget, so
+        // the keep test above stays its only reader.
+        let mut state = State::new(0, 256);
+        state.resting.push((16u32, 4usize, 16u32));
+        state.leased.insert(16, 1);
+        state.settle();
+        // The block stays resting: it was not released.
+        assert_eq!(state.resting, vec![(16u32, 4usize, 16u32)]);
+        // It was not handed back to the free ones.
+        assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
     }
 
     #[test]

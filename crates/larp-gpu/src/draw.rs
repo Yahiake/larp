@@ -7037,6 +7037,20 @@ impl State {
             let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
+            // The read runs at submission, after the piece may be gone or
+            // reissued and its arena page given back: record the piece's
+            // identity to revalidate at submission, and lease its arena page
+            // so a give-back rests it instead of handing the bytes out again
+            // under the read.
+            let piece = if system_copy {
+                crate::pieces::piece_id(address)
+            } else {
+                None
+            };
+            let lease = if piece.is_some() { crate::pager::lease(from) } else { None };
+            if let Some(lease) = lease {
+                list.hold(Box::new(lease));
+            }
             list.defer_host_read(from as *const u8, n * 3 * stride, move || {
                 // The vertices are read in place, at submission: no change
                 // of mapping under the read (see
@@ -7045,13 +7059,19 @@ impl State {
                 // SAFETY: the scratch memory is the list's.
                 let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
                 if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
+                    // The piece may be gone or reissued by now: a gone or
+                    // different piece is zeros, counted gone, never read (the
+                    // lease kept its page from being handed out again, so the
+                    // bytes read are never the new owner's). Gone, the
+                    // vertices are zeros: every vertex the same, triangles of
+                    // no area, nothing drawn (but by a vertex shader that
+                    // places vertices by `SV_VertexID`).
+                    let gone = match piece {
+                        Some(id) => !crate::pieces::same_piece(address, id),
+                        None => true,
+                    };
                     let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
+                    if !gone && crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
                         crate::primitive::expand_rects(&src, dst, stride, &elements);
                     } else {
                         dst.fill(0);

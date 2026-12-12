@@ -552,7 +552,7 @@ pub(crate) fn lease(address: usize) -> Option<Lease> {
         return None;
     };
     let page = st.leased_page(address)?;
-    *st.leased.entry(page).or_insert(0) += 1;
+    st.lease(page);
     Some(Lease { page })
 }
 
@@ -672,6 +672,18 @@ impl State {
         self.buddy.give(page, order);
     }
 
+    /// One deferred host read's lease on `page` begins ([`lease`]): its count
+    /// rises, and a small page leaves the free runs at once, so no slot of it
+    /// is handed out while the read runs ([`index`], [`unlease`]). A block's
+    /// first page is never in the runs, so a block lease only counts here;
+    /// its give-back rests it ([`give`]).
+    fn lease(&mut self, page: u32) {
+        *self.leased.entry(page).or_insert(0) += 1;
+        if let Some(&s) = self.small.get(&page) {
+            self.index(page, s, false);
+        }
+    }
+
     /// One deferred host read's lease on `page` ends ([`Lease`]): its count
     /// drops, and the page's resting block goes back to the free ones only on
     /// the page's last lease, in place of waiting for the next hand-out to
@@ -689,7 +701,16 @@ impl State {
         };
         if last {
             self.leased.remove(&page);
-            self.settle_page(page);
+            if let Some(&s) = self.small.get(&page) {
+                // A small page under its last lease goes back among the free
+                // runs: its free slots may be handed out again. It is never
+                // resting at once - a small page given back empty leaves
+                // `small` before [`give`], and a resting block is out of
+                // `blocks` - so the two cases are disjoint.
+                self.index(page, s, true);
+            } else {
+                self.settle_page(page);
+            }
         }
     }
 
@@ -797,6 +818,14 @@ impl State {
     fn index(&mut self, page: u32, s: Small, on: bool) {
         let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
         if run == 0 {
+            return;
+        }
+        if on && self.leased.contains_key(&page) {
+            // A page a deferred host read still leases is not among the free
+            // ones: no slot of it is handed out under the read, however its
+            // used bits move. A give-back rests the block whole; a small
+            // page's freed slots stay out of the runs until the lease's end
+            // re-indexes them ([`unlease`]).
             return;
         }
         let set = &mut self.runs[usize::from(s.gpu)][run];
@@ -1751,6 +1780,11 @@ mod tests {
         assert!(state.buddy.free.iter().any(|free| free.contains(&16)));
     }
 
+    // Both arena tests replace the process-wide pager state ([`open`]), so
+    // they run one at a time under this lock: while one test's arena is
+    // open, the other's hand-outs and leases would otherwise move it.
+    static ARENA_LOCK: Mutex<()> = Mutex::new(());
+
     /// Restores the process-wide pager state and frees the test's reservation
     /// on drop, so opening an arena leaves nothing behind, even on panic.
     struct ArenaGuard {
@@ -1776,6 +1810,7 @@ mod tests {
         // block out, a deferred read leases it, the block is given back under
         // the lease so it rests instead of going back to the free ones, and the
         // read's `Lease` drop settles it in place.
+        let _serial = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 16 * PAGE;
         // SAFETY: reserving this test's address space alone.
@@ -1818,6 +1853,88 @@ mod tests {
             assert!(st.buddy.free[4].contains(&0));
             assert!(st.buddy.free.iter().enumerate().all(|(k, free)| k == 4 || free.is_empty()));
         }
+    }
+
+    #[test]
+    fn a_small_page_leased_by_a_read_hands_out_no_slot_until_the_lease_ends() {
+        // A deferred host read of a small page's slots keeps every slot of
+        // the page out of the free runs while the read runs, so a slot freed
+        // under the lease cannot be handed to a new owner whose bytes the
+        // read would then consume: the page rests out of the runs until the
+        // lease's end re-indexes it.
+        let _serial = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const LEN: usize = 16 * PAGE;
+        // SAFETY: reserving this test's address space alone.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the host refused the test arena's reservation");
+        let _arena = ArenaGuard { base };
+        open(base, LEN);
+        // The test's stand-in for the title's counters and lock: `Locked`
+        // borrows the title by reference, so this stands in for the title's
+        // own image. Its lock functions do nothing here (there is no title
+        // lock to take); [`Locked::drop`] calls `unlock_fn`, so it is a real
+        // function, not a null.
+        extern "system" fn no_lock(_lock: usize) {}
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static BUDGET: AtomicU64 = AtomicU64::new(1 << 63);
+        let title: &'static Title = Box::leak(Box::new(Title {
+            lock: 0,
+            lock_fn: no_lock as *const () as usize,
+            unlock_fn: no_lock as *const () as usize,
+            used: std::ptr::addr_of!(USED) as *mut u64 as usize,
+            budget: std::ptr::addr_of!(BUDGET) as *const u64 as usize,
+            starved: 0,
+            peak: 0,
+            categories: 0,
+        }));
+        let (at, t) = (base, Locked(title));
+        // Two slots handed out, then the read of the page's first slot leases
+        // the page, as a deferred rectangle read records it.
+        let first = {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.slots(&t, 1, false).expect("the arena has room")
+        };
+        let second = {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.slots(&t, 1, false).expect("the arena has room")
+        };
+        assert_eq!(
+            (second - at) / PAGE,
+            (first - at) / PAGE,
+            "the two slots are not on one page, so the lease does not cover both"
+        );
+        let hold = lease(first).expect("the slot lies in the arena");
+        assert_eq!(USED.load(Relaxed), PAGE as u64);
+        // The first slot is given back under the lease: the page keeps its
+        // one live slot, so it is re-indexed with a free slot, and the lease
+        // holds that slot out of the runs.
+        {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.unslot(&t, first, 1, "test");
+            assert!(st.runs[0].iter().all(|set| !set.contains(&0)));
+        }
+        // The freed slot is not handed out while the read runs: a third
+        // hand-out takes the arena's next page, not the leased one's slot.
+        let third = {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.slots(&t, 1, false).expect("the arena has room")
+        };
+        assert_eq!(third, at + PAGE, "the leased page's freed slot was handed out under the read");
+        // The read's lease ends: the freed slot returns to the runs and the
+        // next hand-out takes it, at the page's first slot.
+        drop(hold);
+        let fourth = {
+            let mut st = state();
+            let st = st.as_mut().expect("the arena is open");
+            st.slots(&t, 1, false).expect("the arena has room")
+        };
+        assert_eq!(fourth, at, "the freed slot did not return to the runs after the lease ended");
+        assert_eq!(USED.load(Relaxed), 2 * PAGE as u64);
     }
 
     #[test]

@@ -506,6 +506,11 @@ struct State {
     /// instead of going back to the free ones, so its pages are neither
     /// decommitted nor handed out again under the read.
     leased: BTreeMap<u32, u32>,
+    /// Scratch for [`State::settle`]'s collect-then-release pass: the blocks
+    /// it can release, kept between passes so repeated settles reuse its
+    /// allocation instead of allocating a fresh one per pass. Empty between
+    /// calls.
+    scratch: Vec<(u32, usize, u32)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -533,23 +538,7 @@ impl Drop for Lease {
         let Some(st) = g.as_mut() else {
             return;
         };
-        // This is the page's last lease only when its count reaches zero here.
-        // A block that rested under it goes back then, in place of waiting for
-        // the next hand-out to settle it; a block resting for another reason
-        // rests on. Only this page is settled, one step of its tree, not the
-        // whole resting walk every lease drop used to run: a list reset drops
-        // many leases, and each must not rescan all resting blocks.
-        let last = match st.leased.get_mut(&self.page) {
-            Some(held) => {
-                *held = held.saturating_sub(1);
-                *held == 0
-            }
-            None => false,
-        };
-        if last {
-            st.leased.remove(&self.page);
-            st.settle_page(self.page);
-        }
+        st.unlease(self.page);
     }
 }
 
@@ -579,6 +568,7 @@ impl State {
             resting: BTreeMap::new(),
             counted: 0,
             leased: BTreeMap::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -631,16 +621,9 @@ impl State {
             self.resting.insert(page, (order, committed));
             add(RESTED, 1);
         } else {
-            self.let_go(page, committed);
+            self.decommit(page, committed);
             self.buddy.give(page, order);
         }
-    }
-
-    /// The `pages` committed pages from `page`, of a block or small page
-    /// going back to the free ones, go back to the system
-    /// ([`State::decommit`]).
-    fn let_go(&mut self, page: u32, pages: u32) {
-        self.decommit(page, pages);
     }
 
     /// The resting blocks whose reads are done go back to the free ones. A
@@ -649,20 +632,25 @@ impl State {
     fn settle(&mut self) {
         let base = self.base;
         // `leased` is a disjoint field, read beside the walk. Blocks that can
-        // go back are collected first, then released after it, so `resting` is
-        // not borrowed across the releases.
+        // go back are collected into the reusable scratch first, then released
+        // after the walk, so `resting` is not borrowed across the releases;
+        // the scratch is kept between passes, so repeated settles reuse its
+        // allocation instead of allocating a fresh one per pass.
         let leased = &self.leased;
-        let mut released: Vec<(u32, usize, u32)> = Vec::new();
+        let mut released = std::mem::take(&mut self.scratch);
+        released.clear();
         for (&page, &(order, committed)) in &self.resting {
             if !(Self::written_at(base, page, order) || leased.contains_key(&page)) {
                 released.push((page, order, committed));
             }
         }
-        for (page, order, committed) in released {
+        for &(page, order, committed) in &released {
             self.resting.remove(&page);
-            self.let_go(page, committed);
+            self.decommit(page, committed);
             self.buddy.give(page, order);
         }
+        released.clear();
+        self.scratch = released;
     }
 
     /// Settles the resting block at `page` in place, now that its last lease
@@ -680,13 +668,34 @@ impl State {
             return;
         }
         self.resting.remove(&page);
-        self.let_go(page, committed);
+        self.decommit(page, committed);
         self.buddy.give(page, order);
+    }
+
+    /// One deferred host read's lease on `page` ends ([`Lease`]): its count
+    /// drops, and the page's resting block goes back to the free ones only on
+    /// the page's last lease, in place of waiting for the next hand-out to
+    /// settle it; a block resting for another reason rests on. Only this page
+    /// is settled, one step of its tree, not the whole resting walk: a list
+    /// reset drops many leases, and each must not rescan all resting blocks.
+    fn unlease(&mut self, page: u32) {
+        // This is the page's last lease only when its count reaches zero here.
+        let last = match self.leased.get_mut(&page) {
+            Some(held) => {
+                *held = held.saturating_sub(1);
+                *held == 0
+            }
+            None => false,
+        };
+        if last {
+            self.leased.remove(&page);
+            self.settle_page(page);
+        }
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&mut self, page: u32, pages: u32) -> bool {
+    fn commit(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -1506,9 +1515,7 @@ pub(crate) fn line(frames: f64) {
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting) = state()
-        .as_ref()
-        .map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
     let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
@@ -1683,6 +1690,65 @@ mod tests {
         assert_eq!(state.resting.len(), 1);
         // It was not handed back to the free ones.
         assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
+    }
+
+    #[test]
+    fn settling_repeatedly_reuses_its_scratch_allocation() {
+        // Settle collects the blocks it can release into a scratch kept in the
+        // state, so repeated passes reuse its allocation instead of allocating
+        // a fresh one per pass (the property main's `settle_resting` vector
+        // reuse pinned). With nothing new to collect, passes leave the scratch
+        // allocated and empty.
+        let mut state = State::new(0, 256);
+        state.resting.insert(16u32, (4usize, 16u32));
+        state.resting.insert(48u32, (2usize, 4u32));
+        state.leased.insert(16, 1);
+        state.settle();
+        // The first pass collected page 48's block: the scratch holds an
+        // allocation and is empty again between passes.
+        assert!(state.scratch.capacity() > 0);
+        assert_eq!(state.scratch.len(), 0);
+        let capacity = state.scratch.capacity();
+        // Repeated passes: page 16 rests under its lease, nothing new is
+        // collected, and the scratch keeps its allocation.
+        for _ in 0..32 {
+            state.settle();
+            assert_eq!(state.scratch.capacity(), capacity);
+            assert_eq!(state.scratch.len(), 0);
+        }
+        // A later pass that does collect reuses the same allocation: with the
+        // lease gone, page 16's block is collected and released without the
+        // scratch growing.
+        state.leased.remove(&16);
+        state.settle();
+        assert!(state.resting.is_empty());
+        assert_eq!(state.scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn a_block_leased_by_two_reads_releases_only_on_the_last_lease_end() {
+        // Two deferred reads lease the same block: the first one's end leaves
+        // the block resting (the other read still needs its bytes), and only
+        // the last one's end releases it to the free ones. This is the
+        // reference-count transition `Lease::drop` runs on the process-wide
+        // state, driven here on a local state so no test shares the
+        // process's.
+        let mut state = State::new(0, 256);
+        state.leased.insert(16, 2);
+        state.give(16, 4, 16);
+        // The block rests under its two leases.
+        assert_eq!(state.resting.get(&16), Some(&(4usize, 16u32)));
+        // The first lease ends: the other still holds the block, so it rests
+        // on and was not handed back.
+        state.unlease(16);
+        assert_eq!(state.leased.get(&16), Some(&1));
+        assert_eq!(state.resting.get(&16), Some(&(4usize, 16u32)));
+        assert!(state.buddy.free.iter().all(|free| !free.contains(&16)));
+        // The last lease ends: the block goes back to the free ones.
+        state.unlease(16);
+        assert!(state.leased.is_empty());
+        assert!(state.resting.is_empty());
+        assert!(state.buddy.free.iter().any(|free| free.contains(&16)));
     }
 
     #[test]

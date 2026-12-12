@@ -8311,8 +8311,11 @@ mod fixed_state_tests {
 /// submitted. The read runs after the piece may be gone or reissued and its
 /// arena page given back: the piece's recorded id is revalidated at
 /// submission, and its arena page is leased so a give-back rests it instead
-/// of handing the bytes out again or decommitting them under the read. A gone
-/// or reissued piece is zeros, counted gone, never the new owner's bytes.
+/// of handing the bytes out again or decommitting them under the read. The
+/// revalidation and the read are not one step: the piece can still be
+/// released between them, and the lease keeps its page resting then, so the
+/// bytes read are only ever that piece's own last bytes. A gone or reissued
+/// piece is zeros, counted gone, never the new owner's bytes.
 fn defer_rect_read(
     list: &HostList,
     address: u64,

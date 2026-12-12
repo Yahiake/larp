@@ -1409,13 +1409,14 @@ impl BatchScratch {
 }
 
 /// Whether two entries' subresource ranges of one resource can name a
-/// subresource in common: the whole range meets every range; two single
-/// subresources meet only at the same index; a single index cannot be
-/// placed against a range of mips and slices without the texture's mip
-/// count, so it is always taken to meet it; two ranges meet where their
-/// mip spans and slice spans cross. Planes are not told apart (a clear
-/// takes plane 0 of each mip and slice it names), so ranges differing
-/// only in planes are taken to meet.
+/// subresource in common: the whole range meets every range; the single
+/// form names one index and ignores the rest of its array
+/// ([`subresource_in_range`]), so two singles meet when their indices are
+/// equal; a single index cannot be placed against a range of mips and
+/// slices without the texture's mip count, so it is always taken to meet
+/// it; two ranges meet where their mip spans and slice spans cross.
+/// Planes are not told apart (a clear takes plane 0 of each mip and slice
+/// it names), so ranges differing only in planes are taken to meet.
 fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     if a == b {
         return true;
@@ -1426,7 +1427,7 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     let a_single = a[1] == 0;
     let b_single = b[1] == 0;
     if a_single && b_single {
-        return false;
+        return a[0] == b[0];
     }
     if a_single || b_single {
         return true;
@@ -2681,6 +2682,8 @@ mod tests {
         assert!(ranges_overlap(whole, s1));
         assert!(ranges_overlap(s1, whole));
         assert!(!ranges_overlap(s0, s1), "two different singles are different subresources");
+        assert!(ranges_overlap([0, 0, 0, 1, 0, 1], s0), "singles of one index meet whatever the rest of their arrays carry");
+        assert!(!ranges_overlap(s0, [1, 0, 0, 1, 0, 1]), "singles of distinct indices do not meet");
         assert!(ranges_overlap(s1, s1));
         assert!(ranges_overlap(s1, r12), "a single cannot be placed against a range without the mip count");
         assert!(ranges_overlap(r12, [2, 2, 1, 2, 0, 1]), "mips 1-2 slices 0-1 meet mips 2-3 slices 1-2");
@@ -2759,6 +2762,50 @@ mod tests {
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].layout, textures[0].layout);
         assert_eq!(first[1].layout, textures[1].layout);
+    }
+
+    /// The single form names one index and ignores the rest of its array
+    /// ([`subresource_in_range`]), so two singles of one resource with
+    /// different arrays but the same index meet: the pick is not injected,
+    /// the batch stands as the title stated it — no clear, no restore, and
+    /// the later entry's shader-read-to-copy-source stands against the
+    /// layout the resource is actually in ([`zeroed_batch`]).
+    #[test]
+    fn two_singles_of_one_index_leave_the_batch_as_the_title_stated() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, [0, 0, 0, 1, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert!(cleared.is_empty(), "the same-index single leaves no clear");
+        assert!(then.is_empty(), "the same-index single leaves no restore");
+        assert_eq!(first.len(), 2);
+        for (kept, stated) in first.iter().zip(&textures) {
+            assert_eq!(kept.layout, stated.layout, "the batch is as the title stated it");
+            assert_eq!(kept.access, stated.access);
+            assert_eq!(kept.sync, stated.sync);
+            assert_eq!(kept.resource, stated.resource);
+            assert_eq!(kept.sub, stated.sub);
+        }
+    }
+
+    /// The boundary: singles of distinct indices are different
+    /// subresources, so the pick still collapses — index 0 cleared in
+    /// RENDER_TARGET and restored to its own layout, index 1's entry
+    /// passing through as stated ([`zeroed_batch`]).
+    #[test]
+    fn singles_of_distinct_indices_still_collapse() {
+        let textures = [
+            tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1),
+            ranged(0x1000, [1, 0, 0, 1, 0, 1], LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, 0),
+        ];
+        let (first, then, cleared) = batch(&textures, &[0]);
+        assert_eq!(cleared, [0], "distinct indices do not meet: the pick stands");
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(first[1].layout, textures[1].layout);
+        assert_eq!(then.len(), 1);
+        assert_eq!(then[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
     }
 
     /// Both overlapping entries picked: a whole range and a single
